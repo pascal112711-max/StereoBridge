@@ -1,8 +1,7 @@
 // Channels and roles.  The protocol names are fixed (see server.py VALID_ROLES / surround.ALL_ROLES).
 import { tr, getLang } from '../i18n';
 
-export const RATE = 48000;
-export const CAPACITY = RATE * 5;                 // 5 s ring buffer per channel
+export { RATE, CAPACITY } from './audio';
 export const ROLES = ['FL', 'FR', 'SL', 'SR', 'FC', 'LFE'] as const;
 export const OPTIONAL: readonly string[] = ['FC', 'LFE'];   // without such a device the centre is folded into FL/FR, LFE is dropped
 

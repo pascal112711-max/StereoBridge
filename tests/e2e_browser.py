@@ -149,8 +149,9 @@ IPHONE_UA = ("Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit
 
 
 class Device:
-    def __init__(self, browser, bridge, name, role, ip, width=430, height=1000, user_agent=None, locale="zh-CN"):
-        self.browser, self.bridge, self.name, self.role, self.ip = browser, bridge, name, role, ip
+    def __init__(self, browser, bridge, name, role, ip, width=430, height=1000, user_agent=None, locale="zh-CN",
+                 url=URL):
+        self.browser, self.bridge, self.name, self.role, self.ip, self.url = browser, bridge, name, role, ip, url
         self.errors, self.size, self.user_agent, self.locale = [], {"width": width, "height": height}, user_agent, locale
 
     async def open(self, connect=True):
@@ -160,9 +161,9 @@ class Device:
         self.page = await self.ctx.new_page()
         self.page.on("pageerror", lambda e: self.errors.append(str(e)))
         self.page.on("console", lambda m: self.errors.append(m.text) if m.type == "error" else None)
-        await self.page.route(URL + "**", serve_web)
+        await self.page.route(self.url + "**", serve_web)
         await self.page.route_web_socket("**/ws", ws_handler(self.bridge, self.ip))
-        await self.page.goto(URL)
+        await self.page.goto(self.url)
         await self.page.evaluate(HOOK)
         await self.page.click(f"label[for=r-{self.role}]")
         if connect:
@@ -182,6 +183,19 @@ class Device:
         await asyncio.sleep(seconds)
         cap = await self.ev("""()=>{const c=__cap;c.on=false;
           return {l:__b64(c.l), r:__b64(c.r), wall:c.wall, heads:c.heads, pbt:c.pbt, n:(c.l[0]||[]).length, sr:ctx.sampleRate}}""")
+        for k in ("l", "r"):
+            cap[k] = np.frombuffer(base64.b64decode(cap[k]), dtype="<i2").astype(np.float64) / 32767.0
+        return cap
+
+    async def capture_worklet(self, seconds):
+        """The AudioWorklet's output, block by block (128 frames), with each block's playhead and the wall
+        time at which that block is heard (from the page's audio-clock -> performance.now() mapping)."""
+        await self.ev("""()=>{const c=window.__wc={l:[],r:[],wall:[],heads:[],pbt:[]};
+          __sb.engine.capture(m=>{const ts=ctx.getOutputTimestamp();c.l.push(m.l);c.r.push(m.r);c.heads.push(m.heads);
+            c.pbt.push(m.ctxTime);c.wall.push(performance.timeOrigin+ts.performanceTime+(m.ctxTime-ts.contextTime)*1000)})}""")
+        await asyncio.sleep(seconds)
+        cap = await self.ev("""()=>{__sb.engine.capture(null);const c=__wc;
+          return {l:__b64(c.l), r:__b64(c.r), wall:c.wall, heads:c.heads, pbt:c.pbt, n:128, sr:ctx.sampleRate}}""")
         for k in ("l", "r"):
             cap[k] = np.frombuffer(base64.b64decode(cap[k]), dtype="<i2").astype(np.float64) / 32767.0
         return cap
@@ -879,6 +893,99 @@ async def scenario_perf(browser):
     await b.cleanup(None)
 
 
+# ----------------------------------------------------------------------------- scenario 6: https -> audio thread
+class DirectDevice(Device):
+    """A page talking to a REAL server.py process over the network (no routing): its https page, its
+    self-signed certificate (accepted, as a user does with "Advanced -> Proceed") and its wss websocket.
+    (A worklet's module is fetched outside Playwright's request routing, so the routed pages above cannot
+    exercise the audio-thread path.)"""
+
+    async def open(self, connect=True):
+        self.ctx = await self.browser.new_context(viewport=self.size, locale=self.locale, ignore_https_errors=True)
+        self.page = await self.ctx.new_page()
+        self.page.on("pageerror", lambda e: self.errors.append(str(e)))
+        self.page.on("console", lambda m: self.errors.append(m.text) if m.type == "error" else None)
+        await self.page.goto(self.url)
+        await self.page.evaluate(HOOK)
+        await self.page.click(f"label[for=r-{self.role}]")
+        if connect:
+            await self.page.click("#connect")
+
+
+def free_port():
+    import socket
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+async def scenario_worklet(_browser):
+    print("\n=== 场景 6：https 页面在浏览器的音频线程（AudioWorklet）上播放（真实服务进程、真实证书）===", flush=True)
+    import ssl
+    import subprocess
+    import urllib.request
+    http_port, https_port = free_port(), free_port()
+    proc = subprocess.Popen([sys.executable, "-B", str(ROOT / "server.py"), "--demo4", "--host", "127.0.0.1",
+                             "--port", str(http_port), "--https-port", str(https_port), "--no-persist", "--lang", "en"],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    unverified = ssl.create_default_context()
+    unverified.check_hostname, unverified.verify_mode = False, ssl.CERT_NONE
+    up = False
+    for _ in range(60):
+        try:
+            urllib.request.urlopen(f"https://127.0.0.1:{https_port}/health", context=unverified, timeout=1).read()
+            up = True
+            break
+        except OSError:
+            await asyncio.sleep(0.25)
+    check("服务同时提供 http 和 https（本机生成的证书）", up, f"http {http_port} / https {https_port}")
+    # A LAN-like host name: http://127.0.0.1 would count as a secure context, a phone's http://192.168.x.x does not.
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(args=["--autoplay-policy=no-user-gesture-required", "--mute-audio",
+                                                "--host-resolver-rules=MAP sbpc.test 127.0.0.1"])
+        secure = f"https://sbpc.test:{https_port}/"
+        fl = DirectDevice(browser, None, "iPhone", "FL", "", url=secure)
+        fr = DirectDevice(browser, None, "Android", "FR", "", url=secure)
+        rear = DirectDevice(browser, None, "MatePad", "REAR", "", 900, 1500, url=secure)
+        plain = DirectDevice(browser, None, "Old phone", "SL", "", url=f"http://sbpc.test:{http_port}/")
+        devs = [fl, fr, rear]
+        try:
+            for d in devs + [plain]:
+                await d.open()
+            ok = await all_playing(devs)
+            check("https 页面的三台设备进入“播放中”", ok, " / ".join([await d.pill() for d in devs]))
+            engines = [await d.ev("()=>__sb.engine.engine") for d in devs + [plain]]
+            check("https 页面使用音频线程（AudioWorklet），http 页面仍用原来的方式",
+                  engines == ["worklet", "worklet", "worklet", "script"], str(engines))
+            await asyncio.sleep(1.0)
+            caps = dict(zip("fl fr rear".split(), await asyncio.gather(*[d.capture_worklet(2.5) for d in devs])))
+            f = {k: (dom(c["l"]), dom(c["r"]), level(c["l"])) for k, c in caps.items()}
+            check("音频线程播放正确：FL 440 Hz、FR 660 Hz、平板左 SL 880 / 右 SR 1320 Hz",
+                  abs(f["fl"][0] - 440) < 8 and abs(f["fr"][0] - 660) < 8 and abs(f["rear"][0] - 880) < 8
+                  and abs(f["rear"][1] - 1320) < 8 and min(v[2] for v in f.values()) > 0.05, str(f))
+            o = {k: frame_offset_ms(c) for k, c in caps.items()}
+            spread = max(o.values()) - min(o.values()) if None not in o.values() else 1e9
+            check("音频线程上三台设备同时播放（偏差 ≤ 10 ms）", spread <= 10.0, f"spread={spread:.2f} ms")
+            seams = {k: ticks(c) for k, c in caps.items()}
+            check("音频线程播放连续：没有跳变或掉音", not any(own for own, _ in seams.values()),
+                  "page seams / output dropouts of this machine: " + str(seams))
+            # the point of the audio thread: a busy page (300 ms of solid main-thread work) no longer interrupts it
+            task = asyncio.create_task(fl.capture_worklet(2.0))
+            await asyncio.sleep(0.6)
+            await fl.ev("()=>{const t=performance.now();while(performance.now()-t<300){}}")
+            cap = await task
+            check("页面主线程卡住 300 ms 时，音频线程照样连续播放", ticks(cap)[0] == 0 and abs(dom(cap["l"]) - 440) < 8,
+                  f"seams={ticks(cap)} f={dom(cap['l']):.0f}")
+            tip = await plain.ev("()=>document.body.innerText")
+            check("http 页面提示改用 https 地址获得更稳的同步", f"https://sbpc.test:{https_port}/" in tip, tip[:160])
+            errs = {d.name: d.errors for d in devs + [plain] if d.errors}
+            check("场景 6 页面没有 JavaScript 错误", not errs, str(errs)[:200])
+        finally:
+            await browser.close()
+            proc.terminate()
+            proc.wait(5)
+
+
 async def main():
     async with async_playwright() as p:
         browser = await p.chromium.launch(args=["--autoplay-policy=no-user-gesture-required", "--mute-audio"])
@@ -888,6 +995,7 @@ async def main():
             await scenario_sub_english(browser)
             await scenario_room(browser)
             await scenario_perf(browser)
+            await scenario_worklet(browser)
         finally:
             await browser.close()
     bad = [r for r in results if not r[1]]

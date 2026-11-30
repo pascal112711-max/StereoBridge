@@ -197,7 +197,7 @@ REOPEN_WAIT_S = 0.3            # after the default device changed: silence for t
 # earlier (VLC: J key, 50 ms per press), which puts picture and sound back together.
 MIC_INPUT_MS = 10.0            # typical Windows shared-mode microphone latency, part of every calibration reading
 AV_EXTRA_LIMIT = 500.0         # a calibration result beyond this is not believed
-DIAG_KEYS = ("sr", "buf", "under", "fx", "ver", "ceil", "mode")
+DIAG_KEYS = ("sr", "buf", "under", "fx", "ver", "ceil", "mode", "eng")
 ROLE_ALIASES = {"L": "FL", "R": "FR"}  # protocol v1 clients (two-phone stereo)
 
 
@@ -447,6 +447,7 @@ class StereoBridge:
             s.delay_ms = s.delay_base
         self.calibrating = False
         self.join = join_qr(join_urls or [])
+        self.https_port = 0                        # the page is also served over https on this port (0: not)
         self.started_at = time.monotonic()
         self._save_handle: asyncio.TimerHandle | None = None
 
@@ -963,7 +964,7 @@ class StereoBridge:
         self.refresh_optional_roles()
         hello = {"type": "hello", "v": 2, "rate": RATE, "role": role, "channel": role,
                  "channels": peer.channels, "demo": self.demo, "config": self.config_payload(),
-                 "duplicates": duplicates, "version": APP_VERSION}
+                 "duplicates": duplicates, "version": APP_VERSION, "https_port": self.https_port}
         if peer.is_control:
             hello["join"] = self.join                 # the "scan to join" links, for the control panel
         await ws.send_json(hello)
@@ -1002,7 +1003,7 @@ class StereoBridge:
             if clean.get("buf") != old.get("buf") or clean.get("sr") != old.get("sr"):
                 print(f"[DEVICE] {peer.ip} ({peer.label or '?'}, {peer.kind or '?'}): {peer.role} "
                       f"sample rate {clean.get('sr', '?')} Hz, output buffer {clean.get('buf', '?')}, "
-                      f"page {clean.get('ver', '?')}", flush=True)
+                      f"page {clean.get('ver', '?')}, audio {clean.get('eng', 'script')}", flush=True)
             peer.diag = clean
         g = _num(obj.get("glitches"), 0, 1e9)
         now = time.monotonic()
@@ -1497,12 +1498,60 @@ def ip_rank(ip: str) -> tuple[int, str]:
     return (4, ip)
 
 
-def join_urls(host: str, port: int) -> list[str]:
-    """Links a phone can open directly."""
+def join_urls(host: str, port: int, https_port: int | None = None) -> list[str]:
+    """Links a phone can open directly: the https page when it is served (the browser's audio thread is
+    only available there), otherwise the plain http one."""
     if host in ("127.0.0.1", "localhost", "::1"):
         return []
     ips = private_ips() if host in ("0.0.0.0", "") else [host]
+    if https_port:
+        return [f"https://{ip}:{https_port}/" for ip in ips]
     return [f"http://{ip}:{port}/" for ip in ips]
+
+
+def https_context(host: str, persist: bool):
+    """TLS context for the https page, with a self-signed certificate for this PC's addresses (made on first
+    use, see tls.py).  None, with a note on the console, when that fails: the http page still works."""
+    import tempfile
+    import tls
+    folder = APP_DIR if persist else Path(tempfile.mkdtemp(prefix="stereobridge-"))
+    ips = sorted(set(private_ips() + ["127.0.0.1"])) if host in ("0.0.0.0", "") else [host]
+    ips = [ip for ip in ips if _is_ip(ip)]
+    try:
+        cert, key = tls.ensure_certificate(folder, ips)
+        return tls.server_context(cert, key)
+    except Exception as exc:                            # noqa: BLE001 - https is an extra, not a requirement
+        print(T(f"[WARN] 无法启用 https（{exc}），只提供 http 页面。",
+                f"[WARN] Could not enable https ({exc}); only the http page is served."), flush=True)
+        return None
+
+
+def _is_ip(text: str) -> bool:
+    try:
+        ipaddress.ip_address(text)
+        return True
+    except ValueError:
+        return False
+
+
+def serve(app: web.Application, host: str, port: int, https_port: int, ssl_ctx) -> None:
+    """The page and websocket on http (`port`) and, with a certificate, on https (`https_port`) too."""
+    async def go() -> None:
+        runner = web.AppRunner(app)
+        await runner.setup()
+        try:
+            await web.TCPSite(runner, host, port).start()
+            if ssl_ctx is not None:
+                try:
+                    await web.TCPSite(runner, host, https_port, ssl_context=ssl_ctx).start()
+                except OSError as exc:
+                    print(T(f"[WARN] https 端口 {https_port} 无法使用（{exc}），只提供 http 页面。",
+                            f"[WARN] https port {https_port} is not available ({exc}); only http is served."),
+                          flush=True)
+            await asyncio.Event().wait()
+        finally:
+            await runner.cleanup()
+    asyncio.run(go())
 
 
 def print_join_qr(url: str) -> None:
@@ -1533,6 +1582,9 @@ def main():
     parser.add_argument("--play-test", action="store_true",
                         help="Play a per-channel test through the Windows default output and exit")
     parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--https-port", type=int, default=8766,
+                        help="Also serve the page over https on this port (self-signed certificate; the phones' "
+                             "browsers then play on their audio thread). 0 = http only")
     parser.add_argument("--host", default="0.0.0.0", help="Listen on all interfaces by default")
     parser.add_argument("--no-center-mix", action="store_true",
                         help="5.1/7.1: do not fold the centre channel into FL/FR")
@@ -1557,9 +1609,12 @@ def main():
     demo = args.demo or args.demo4
     renderer = sr.ChannelBedRenderer(center_mix=not args.no_center_mix, lfe_mix=args.lfe_mix,
                                      fold_side=not args.no_side_fold)
-    links = join_urls(args.host, args.port)
+    ssl_ctx = https_context(args.host, not args.no_persist) if args.https_port else None
+    https_port = args.https_port if ssl_ctx is not None else 0
+    links = join_urls(args.host, args.port, https_port)
     bridge = StereoBridge(demo, "quad" if args.demo4 else "stereo",
                           None if args.no_persist else SETTINGS_FILE, renderer, join_urls=links)
+    bridge.https_port = https_port
     print(f"\n========== StereoBridge {APP_VERSION} ==========")
     print(T("无需配对码：连上这台电脑的热点，打开下面的地址即可。",
             "No pairing code: join this PC's hotspot and open the address below."))
@@ -1571,6 +1626,14 @@ def main():
         print(T(f"电脑: http://127.0.0.1:{args.port}", f"PC: http://127.0.0.1:{args.port}"))
         for ip in private_ips():
             print(T(f"手机: http://{ip}:{args.port}", f"Phone: http://{ip}:{args.port}"))
+            if https_port:
+                print(T(f"手机（推荐，同步更稳）: https://{ip}:{https_port}",
+                        f"Phone (recommended, steadier sync): https://{ip}:{https_port}"))
+        if https_port:
+            print(T("https 页面第一次打开时浏览器会提示“不安全/不是私密连接”：这是本机自己生成的证书，"
+                    "点“高级 → 继续访问”即可，每台设备只需一次。",
+                    "The https page warns once per device (\"not private\"): the certificate was made by this PC. "
+                    "Tap Advanced -> Proceed."))
     else:
         # Bound to one interface only: 127.0.0.1 would NOT work, the PC's browser must use this address too.
         print(T(f"电脑和手机: http://{args.host}:{args.port}", f"PC and phones: http://{args.host}:{args.port}"))
@@ -1585,7 +1648,7 @@ def main():
         print(T("捕获 Windows 系统声音（全部原生声道；立体声不会被伪造成环绕声）",
                 "Windows system-output capture mode (all native channels; stereo is never faked into surround)"))
     print(T("请保持这个窗口打开。按 Ctrl+C 停止。\n", "Keep this window open. Ctrl+C to stop.\n"), flush=True)
-    web.run_app(bridge.make_app(), host=args.host, port=args.port, print=None)
+    serve(bridge.make_app(), args.host, args.port, https_port, ssl_ctx)
 
 
 def run() -> None:
