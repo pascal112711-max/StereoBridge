@@ -127,7 +127,7 @@ function SyncCard() {
       <Range id="ctlDelay" min={220} max={1200} step={10} value={delayMs} onInput={(v) => setDelay(v, false)} />
       <label className="sw-row">
         <span className="sw-text">{tr('自动缓冲', 'Automatic buffer')}
-          <span className="sw-state">{tr('持续卡顿时自动加大；网络稳定半分钟后平滑降回你设定的值', 'Raised on repeated dropouts; glides back to your value after 30 stable seconds')}</span></span>
+          <span className="sw-state">{tr('持续卡顿时自动加大；稳定后平滑降回你设定的值（刚卡过的水位会先保持 10 分钟以上，避免来回变化）', 'Raised on repeated dropouts; glides back to your value once stable (a level that just failed is kept for 10 minutes or more, so the delay does not keep changing)')}</span></span>
         <Switch id="ctlAuto" checked={autoBuf} remote onChange={(v) => send({type: 'set', auto: v})} />
       </label>
       <p id="autoNote" className="status-line" role="status">{auto ? srv(auto, 'note') : ''}</p>

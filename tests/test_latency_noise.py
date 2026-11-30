@@ -247,3 +247,34 @@ def test_calibration_measures_the_devices_real_extra_delay_for_av_sync(tmp_path)
         again = srv.Settings(tmp_path / "s.json")                           # remembered across restarts
         assert again.av_extra_ms == b.settings.av_extra_ms
     run(go())
+
+
+# ----------------------------------------------------------------------------- automatic buffer: no see-saw
+def test_buffer_does_not_glide_back_to_a_level_that_just_failed():
+    """Dropouts at 750 ms raised the buffer to 800; it used to glide back to 750 half a minute later, fail,
+    jump back up - every device's delay kept changing.  Now the raised level holds, longer after each raise."""
+    async def go():
+        b = make()
+        a, _ = await connect(b, "10.0.40.1", "FL")
+        next(iter(b.clients)).joined -= srv.JOIN_GRACE_S
+        s = b.settings
+        s.delay_ms = s.delay_base = 750
+        now = time.monotonic()
+        b.glitch_events.append((now, 5))
+        assert await b.auto_buffer_tick(now) and s.delay_ms == 800                 # dropouts: raised
+        b.last_glitch_at = now
+        later = now + srv.STABLE_S + srv.LOWER_GAP_S + 5
+        assert not await b.auto_buffer_tick(later) and s.delay_ms == 800           # stable, but holds the level
+        after = now + srv.FLOOR_HOLD_S + 1
+        assert await b.auto_buffer_tick(after) and s.delay_ms == 750               # held long enough: back down
+        b.glitch_events.append((after + 1, 5))
+        assert await b.auto_buffer_tick(after + 1) and s.delay_ms == 800           # failed again ...
+        assert not await b.auto_buffer_tick(after + srv.FLOOR_HOLD_S + 60)         # ... now held twice as long
+        assert await b.auto_buffer_tick(after + 2 * srv.FLOOR_HOLD_S + 60) and s.delay_ms == 750
+        ctl, _ = await connect(b, "10.0.40.2", "CONTROL")
+        b.glitch_events.append((after + 3000, 5))
+        await b.auto_buffer_tick(after + 3000)
+        ctl.say(type="set", delay=900)                                             # chosen by hand: starts afresh
+        await asyncio.sleep(0.05)
+        assert b.floor_ms == 0 and s.delay_base == 900
+    run(go())

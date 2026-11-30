@@ -169,6 +169,12 @@ MAX_COALESCE = 10
 STABLE_S = 30.0
 LOWER_STEP_MS = 50
 LOWER_GAP_S = 30.0
+# A buffer level at which devices had dropouts is not tried again at once: after a raise the buffer stays at
+# least at the raised level for FLOOR_HOLD_S, doubled on every further raise (up to FLOOR_HOLD_MAX_S).  Without
+# this it glided down to the level that had just failed, failed again and jumped back up - every half minute
+# - and the delay of every device kept changing.  A delay set by hand starts afresh.
+FLOOR_HOLD_S = 600.0
+FLOOR_HOLD_MAX_S = 3600.0
 SAVE_DELAY_S = 0.8              # settings are written at most this often (slider drags send ~12 msg/s)
 
 DELAY_MIN, DELAY_MAX = 220, 1200       # shared playback buffer, ms (same for every device)
@@ -428,6 +434,9 @@ class StereoBridge:
         self.glitch_events: deque[tuple[float, int]] = deque()
         self.last_raise = 0.0
         self.last_lower = 0.0
+        self.floor_ms = 0                          # lowest buffer that is known to be needed (see FLOOR_HOLD_S)
+        self.floor_until = 0.0
+        self.floor_hold = FLOOR_HOLD_S
         self.last_glitch_at = 0.0
         self.auto_raises = 0
         self.auto_lowers = 0
@@ -1024,6 +1033,9 @@ class StereoBridge:
                 and now >= self.glitch_quiet_until)
 
     async def handle_set(self, obj: dict) -> None:
+        if obj.get("delay", obj.get("delay_ms")) is not None:
+            # a delay chosen by hand: the automatic buffer starts afresh from it
+            self.floor_ms, self.floor_until, self.floor_hold = 0, 0.0, FLOOR_HOLD_S
         changed = self.settings.apply(obj)
         if not changed:
             return
@@ -1154,6 +1166,9 @@ class StereoBridge:
         if (s.auto_buffer and recent >= 3 and now - self.last_raise > 8.0 and s.delay_ms < DELAY_MAX):
             s.delay_ms = min(DELAY_MAX, s.delay_ms + 50)
             self.last_raise = now
+            # the level below did not hold: keep at least this one for a while, longer each time
+            self.floor_ms, self.floor_until = s.delay_ms, now + self.floor_hold
+            self.floor_hold = min(FLOOR_HOLD_MAX_S, self.floor_hold * 2)
             self.auto_raises += 1
             self.auto_note = f"检测到卡顿，已自动把共享缓冲提高到 {s.delay_ms} ms"
             self.auto_note_en = f"Dropouts detected: the shared buffer was raised to {s.delay_ms} ms"
@@ -1162,10 +1177,11 @@ class StereoBridge:
             await self.broadcast_config()
             print(f"[AUTO] {T(self.auto_note, self.auto_note_en)}", flush=True)
             return True
-        if (s.auto_buffer and s.delay_ms > s.delay_base and self.clients and not recent
+        lowest = max(s.delay_base, self.floor_ms if now < self.floor_until else 0)
+        if (s.auto_buffer and s.delay_ms > lowest and self.clients and not recent
                 and now - self.last_glitch_at > STABLE_S and now - self.last_raise > STABLE_S
                 and now - self.last_lower > LOWER_GAP_S):
-            s.delay_ms = max(s.delay_base, s.delay_ms - LOWER_STEP_MS)
+            s.delay_ms = max(lowest, s.delay_ms - LOWER_STEP_MS)
             self.last_lower = now
             self.auto_lowers += 1
             self.auto_note = (f"网络已稳定，共享缓冲正在平滑降回 {s.delay_ms} ms"
