@@ -166,6 +166,7 @@ MAX_COALESCE = 10
 # once every device has played without a glitch for STABLE_S seconds.  Each 50 ms step takes the devices
 # ~25 s to glide through (0.2 % speed), so LOWER_GAP_S is just above that.  (It used to take 60 s + 45 s per
 # step: after a few raises the buffer - and the latency - practically never came back down.)
+LATENCY_MARGIN_MS = 120        # on top of a device's own output latency: network jitter, the PC's packet pacing
 STUCK_S = 10                   # a device that has not played for this long does not steer the shared buffer
 STABLE_S = 30.0
 LOWER_STEP_MS = 50
@@ -1039,8 +1040,27 @@ class StereoBridge:
         from a device that has not played at all for STUCK_S: one that misses audio in every block has a
         problem of its own (e.g. a wrong audio clock) that no shared buffer can fix - counting it would only
         push everybody's delay up to the maximum."""
-        return (now - peer.joined >= JOIN_GRACE_S and not self.stream_down
-                and now >= self.glitch_quiet_until and now - peer.last_playing < STUCK_S)
+        if now - peer.joined < JOIN_GRACE_S or self.stream_down or now < self.glitch_quiet_until:
+            return False
+        return now - peer.last_playing < STUCK_S or self.too_small_for(peer)
+
+    def too_small_for(self, peer: Peer) -> bool:
+        """Is the shared buffer shorter than this device's own output latency needs?"""
+        return (peer.latency is not None
+                and peer.latency + self.capture_lag_ms + LATENCY_MARGIN_MS >= self.settings.delay_ms)
+
+    def latency_need(self, now: float) -> int:
+        """The smallest shared buffer every device can play with.  A sample captured at t must be on the
+        device by t + delay - its output latency (the time from "due" to "heard", which the page measures),
+        after the PC's capture pipeline and the network: so delay >= latency + capture + margin.  A device
+        whose latency is larger can never play, however long it waits - raising step by step on its
+        dropouts took minutes (and with a Bluetooth speaker or a large Android output buffer that is
+        several hundred ms)."""
+        lats = [p.latency for p in self.clients if p.latency is not None and now - p.last_stats < 5.0]
+        if not lats:
+            return 0
+        need = max(lats) + self.capture_lag_ms + LATENCY_MARGIN_MS
+        return min(DELAY_MAX, int(math.ceil(need / LOWER_STEP_MS) * LOWER_STEP_MS))
 
     async def handle_set(self, obj: dict) -> None:
         if obj.get("delay", obj.get("delay_ms")) is not None:
@@ -1174,6 +1194,19 @@ class StereoBridge:
             self.glitch_events.popleft()
         recent = sum(n for _, n in self.glitch_events)
         s = self.settings
+        need = self.latency_need(now) if s.auto_buffer else 0
+        if s.auto_buffer and s.delay_ms < need:
+            # a device's own output latency is longer than the buffer: straight to what it needs
+            s.delay_ms = need
+            self.last_raise = now
+            self.auto_raises += 1
+            self.auto_note = f"有设备的输出延迟较大，已自动把共享缓冲提高到 {s.delay_ms} ms"
+            self.auto_note_en = f"A device has a long output latency: the shared buffer was raised to {s.delay_ms} ms"
+            self.glitch_events.clear()
+            self.schedule_save()
+            await self.broadcast_config()
+            print(f"[AUTO] {T(self.auto_note, self.auto_note_en)}", flush=True)
+            return True
         if (s.auto_buffer and recent >= 3 and now - self.last_raise > 8.0 and s.delay_ms < DELAY_MAX):
             s.delay_ms = min(DELAY_MAX, s.delay_ms + 50)
             self.last_raise = now
@@ -1191,7 +1224,7 @@ class StereoBridge:
             await self.broadcast_config()
             print(f"[AUTO] {T(self.auto_note, self.auto_note_en)}", flush=True)
             return True
-        lowest = max(s.delay_base, self.floor_ms if now < self.floor_until else 0)
+        lowest = max(s.delay_base, self.floor_ms if now < self.floor_until else 0, need)
         if (s.auto_buffer and s.delay_ms > lowest and self.clients and not recent
                 and now - self.last_glitch_at > STABLE_S and now - self.last_raise > STABLE_S
                 and now - self.last_lower > LOWER_GAP_S):

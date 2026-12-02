@@ -232,6 +232,32 @@ def test_a_device_that_never_plays_does_not_push_everybodys_buffer_up():
     run(go())
 
 
+def test_buffer_covers_the_slowest_devices_output_latency_at_once():
+    """An Android phone that hears its audio 516 ms after it is due cannot play from a 220 ms buffer, however
+    long it waits: the buffer goes straight to what it needs, and does not glide below it."""
+    async def go():
+        b = make()
+        s = b.settings
+        s.delay_ms = s.delay_base = 220
+        a, _ = await connect(b, "10.0.9.3", "FL")
+        c, _ = await connect(b, "10.0.9.4", "FR")
+        a.say(type="stats", rtt=3, ahead=None, lat=516, glitches=0, state="x", code="buffering")
+        c.say(type="stats", rtt=3, ahead=200, lat=5, glitches=0, state="x", code="playing")
+        await asyncio.sleep(0.02)
+        now = time.monotonic()
+        assert await b.auto_buffer_tick(now) and s.delay_ms == 650               # 516 + 120 -> 650
+        for p in b.clients:
+            p.joined -= 1000
+        b.last_glitch_at = now - 1000
+        far = now + 10000
+        for p in b.clients:
+            p.last_stats = far
+        assert not await b.auto_buffer_tick(far) and s.delay_ms == 650            # not below what it needs
+        b.clients = {p for p in b.clients if p.latency < 100}                     # the phone leaves
+        assert await b.auto_buffer_tick(far + 100) and s.delay_ms == 600          # glides back towards 220
+    run(go())
+
+
 # ----------------------------------------------------------------------------- A/V sync figure
 def test_av_sync_is_buffer_plus_offsets_plus_capture_until_calibrated():
     async def go():
