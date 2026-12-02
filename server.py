@@ -36,6 +36,7 @@ from pathlib import Path
 import numpy as np
 from aiohttp import WSMsgType, web
 
+import nowplaying as npx
 import qr
 import surround as sr
 from surround import ALL_INDEX, ALL_ROLES, ROLE_INDEX, ROLES
@@ -455,6 +456,16 @@ class StereoBridge:
         self.metro_anchor: int | None = None     # frame of beat 0; None: start at the next block
         self.metro_click = sr.metronome_click()
         self.metro_thump = sr.metronome_thump()
+        # Lyrics and light on the devices: the song the PC plays (Windows' media session), its synced lyrics,
+        # and the beats of the captured sound.  fx is changed from the control panel.
+        self.watcher = npx.MediaWatcher()
+        self.track: npx.Track | None = None
+        self.lyrics: list[tuple[int, str]] | None = None
+        self.lyrics_status = "none"            # none | loading | found | missing | off
+        self.lyrics_cache: dict[str, list[tuple[int, str]] | None] = {}
+        self.http: object = None               # aiohttp.ClientSession for the lyrics lookups (made on first use)
+        self.beat_detector = npx.BeatDetector(RATE)
+        self.fx = {"lyrics": True, "flash": True, "flash_level": 0.6, "bg": "auto", "online": True}
         self.join = join_qr(join_urls or [])
         self.started_at = time.monotonic()
         self._save_handle: asyncio.TimerHandle | None = None
@@ -531,6 +542,120 @@ class StereoBridge:
             self.metro_anchor = None
             self.metro_on = on
 
+    # ------------------------------------------------------------------ lyrics and light (now playing)
+    def publish_beat(self, ms: float, strength: float) -> None:
+        """A beat at `ms` on the packets' timeline: each device flashes when its own speaker plays it."""
+        peers = tuple(self.clients) + tuple(self.controllers)
+        if peers:
+            asyncio.ensure_future(self.broadcast(peers, {"type": "beat", "ms": round(ms, 1), "s": strength}))
+
+    def nowplaying_payload(self) -> dict:
+        t = self.track
+        track = None
+        if t is not None and t.title:
+            track = {"app": t.app, "title": t.title, "artist": t.artist, "album": t.album,
+                     "playing": t.playing, "rate": t.rate, "pos_ms": round(t.pos_ms, 1), "at_ms": round(t.at_ms, 1),
+                     "duration_ms": t.duration_ms,
+                     "art": f"/nowplaying/art?k={t.art_key}" if t.art else None}
+        return {"type": "nowplaying", "available": self.watcher.available, "reason": self.watcher.reason,
+                "now_ms": round(audio_clock() * 1000, 1), "track": track,
+                "lines": self.lyrics if (track and self.lyrics) else None,
+                "lyrics": self.lyrics_status if track else "none", "fx": dict(self.fx)}
+
+    async def broadcast_nowplaying(self) -> None:
+        await self.broadcast(tuple(self.clients) + tuple(self.controllers), self.nowplaying_payload())
+
+    async def nowplaying_tick(self) -> bool:
+        """Poll the media session; tell everyone when the song, play/pause or the position changed.
+        Returns True when something was broadcast."""
+        clock = audio_clock() * 1000
+        t = await self.watcher.poll(clock)
+        if t is not None:
+            t.at_ms += self.capture_lag_ms          # stamped like the packets that carry that moment of sound
+        old = self.track
+        new_song = t is not None and (old is None or t.key != old.key)
+        changed = new_song or (t is None) != (old is None)
+        if t is not None and old is not None and not new_song:
+            changed = (t.playing != old.playing or t.art_key != old.art_key
+                       or abs(t.position(clock) - old.position(clock)) > 700)   # a seek, or the anchor drifted
+        if not changed:
+            return False
+        self.track = t
+        if new_song:
+            self.lyrics = None
+            if not (self.fx["online"] and t.title):
+                self.lyrics_status = "off"
+            elif t.key in self.lyrics_cache:
+                self.lyrics = self.lyrics_cache[t.key]
+                self.lyrics_status = "found" if self.lyrics else "missing"
+            else:
+                self.lyrics_status = "loading"
+                self.tasks.append(asyncio.create_task(self.load_lyrics(t)))
+        await self.broadcast_nowplaying()
+        return True
+
+    async def load_lyrics(self, t: npx.Track) -> None:
+        import aiohttp
+        if self.http is None:
+            self.http = aiohttp.ClientSession(headers={"User-Agent": npx.USER_AGENT},
+                                              timeout=aiohttp.ClientTimeout(total=8))
+        try:
+            lines = await npx.fetch_lyrics(self.http, t.title, t.artist,
+                                           t.duration_ms / 1000 if t.duration_ms else None)
+        except Exception as exc:                          # noqa: BLE001 - no lyrics is not an error
+            print(f"[LYRICS] {t.title}: {exc}", flush=True)
+            lines = None
+        if len(self.lyrics_cache) > 100:
+            self.lyrics_cache.clear()
+        self.lyrics_cache[t.key] = lines
+        if self.track is not None and self.track.key == t.key:
+            self.lyrics = lines
+            self.lyrics_status = "found" if lines else "missing"
+            print(f"[LYRICS] {t.artist} - {t.title}: {len(lines) if lines else 'none'}", flush=True)
+            await self.broadcast_nowplaying()
+
+    async def nowplaying_loop(self) -> None:
+        warned = False
+        while True:
+            try:
+                await self.nowplaying_tick()
+            except Exception as exc:                      # noqa: BLE001 - keep polling (app closed, COM hiccup)
+                if not warned:
+                    print(f"[NOWPLAYING] {exc}", flush=True)
+                    warned = True
+            if not self.watcher.available:
+                print(f"[NOWPLAYING] off: {self.watcher.reason}", flush=True)
+                return
+            await asyncio.sleep(0.5)
+
+    async def set_fx(self, obj: dict) -> None:
+        """Control panel: {"type": "fx", "lyrics": bool, "flash": bool (a ripple on each beat), "flash_level": 0..1,
+        "bg": "auto" | "#rrggbb", "online": bool} (any subset)."""
+        fx = self.fx
+        for k in ("lyrics", "flash", "online"):
+            if isinstance(obj.get(k), bool):
+                fx[k] = obj[k]
+        lvl = obj.get("flash_level")
+        if isinstance(lvl, (int, float)) and not isinstance(lvl, bool) and math.isfinite(lvl):
+            fx["flash_level"] = round(max(0.0, min(1.0, float(lvl))), 2)
+        bg = obj.get("bg")
+        if isinstance(bg, str) and (bg == "auto" or re.fullmatch(r"#[0-9a-fA-F]{6}", bg)):
+            fx["bg"] = bg.lower()
+        t = self.track
+        if fx["online"] and t is not None and t.title and self.lyrics_status == "off":
+            self.lyrics_status = "loading"               # switched back on: look up the song playing now
+            self.tasks.append(asyncio.create_task(self.load_lyrics(t)))
+        await self.broadcast_nowplaying()
+
+    async def nowplaying_art(self, request: web.Request) -> web.Response:
+        t = self.track
+        if t is None or not t.art:
+            raise web.HTTPNotFound()
+        # The URL carries the image's hash, so it can be cached.  CORS: the desktop client's page (another origin)
+        # reads the cover's pixels for the background colour.
+        return web.Response(body=t.art, content_type=t.art_type or "image/jpeg",
+                            headers={"Cache-Control": "max-age=3600", "Access-Control-Allow-Origin": "*"})
+
     def push_samples(self, frames: np.ndarray, first_ms: float, gap: bool = False) -> None:
         """frames: (n, source_channels) float audio straight from Windows (or the demo generator).
 
@@ -567,6 +692,10 @@ class StereoBridge:
         self.frames_sent += 1
         self.clock.update(first_frame, first_ms)
         self.frame_cursor += n
+        if listening and self.fx["flash"] and self.loop is not None:
+            beat = self.beat_detector.process(frames, first_ms)
+            if beat is not None:
+                self.loop.call_soon_threadsafe(self.publish_beat, *beat)
         if listening:                                        # nobody connected: nothing to pack or to send
             assert self.loop is not None
             self.loop.call_soon_threadsafe(self.publish, sr.pack_roles(four, first_frame, first_ms, listening))
@@ -1017,6 +1146,7 @@ class StereoBridge:
         if peer.is_control:
             hello["join"] = self.join                 # the "scan to join" links, for the control panel
         await ws.send_json(hello)
+        await self.tell(peer, self.nowplaying_payload())     # lyrics and light: the song playing right now
         if peer.is_control:
             await self.tell(peer, self.state_payload())
         else:
@@ -1172,6 +1302,8 @@ class StereoBridge:
                     await self.handle_reset()
                 elif kind == "calibrate" and peer.is_control:
                     self.start_calibration()
+                elif kind == "fx" and peer.is_control:
+                    await self.set_fx(obj)
                 elif kind == "metronome" and peer.is_control:
                     self.set_metronome(obj)
                     await self.broadcast(self.controllers, self.state_payload())
@@ -1372,7 +1504,8 @@ class StereoBridge:
             target = self.generator4 if self.demo_kind == "quad" else self.generator
         self.capture_thread = threading.Thread(target=target, daemon=True, name="AudioCapture")
         self.capture_thread.start()
-        self.tasks += [asyncio.create_task(self.auto_buffer_loop()), asyncio.create_task(self.state_loop())]
+        self.tasks += [asyncio.create_task(self.auto_buffer_loop()), asyncio.create_task(self.state_loop()),
+                       asyncio.create_task(self.nowplaying_loop())]
 
     async def cleanup(self, app: web.Application) -> None:
         self.flush_save_now()                         # Ctrl+C never loses the last slider move
@@ -1380,6 +1513,8 @@ class StereoBridge:
         for t in self.tasks:
             t.cancel()
         await asyncio.gather(*self.tasks, return_exceptions=True)
+        if self.http is not None:
+            await self.http.close()
         for peer in tuple(self.clients) + tuple(self.controllers):
             await peer.ws.close()
         if self.capture_thread:
@@ -1391,6 +1526,7 @@ class StereoBridge:
         if (WEB_DIR / "assets").is_dir():
             app.router.add_static("/assets", WEB_DIR / "assets")
         app.router.add_get("/health", self.health)
+        app.router.add_get("/nowplaying/art", self.nowplaying_art)
         app.router.add_get("/ws", self.handle_ws)
         app.on_startup.append(self.startup)
         app.on_cleanup.append(self.cleanup)

@@ -32,6 +32,24 @@ export interface CtlState {
   /** The same beat on every channel at once, for fine-tuning the offsets by ear. */
   metronome?: {on?: boolean; bpm?: number};
 }
+/** The song the PC plays (Windows' media session), its synced lyrics and the lyrics-and-light settings. */
+export interface NpTrack {
+  app: string; title: string; artist: string; album: string;
+  playing: boolean; rate: number;
+  pos_ms: number; at_ms: number;          // the song was at pos_ms at the service's audio-clock time at_ms
+  duration_ms: number | null;
+  art: string | null;                     // cover image URL on the service
+}
+/** flash / flash_level: a drop on the water on every beat, and how strong. */
+export interface NpFx { lyrics: boolean; flash: boolean; flash_level: number; bg: string; online: boolean }
+export interface NowPlaying {
+  available: boolean; reason?: string;
+  now_ms: number; recvAt: number;         // the service's clock when sent / performance.now() when received
+  track: NpTrack | null;
+  lines: [number, string][] | null;
+  lyrics: 'none' | 'loading' | 'found' | 'missing' | 'off';
+  fx: NpFx;
+}
 export interface JoinItem { url: string; rows?: string[] }
 export interface Status { cls: 'idle' | 'ok' | 'warn' | 'bad'; label: string; hint: string; code: string }
 export interface Stats { ch: string; rtt: string; buf: string; lat: string; glitch: string }
@@ -73,6 +91,7 @@ export interface AppState {
   toast: {text: string; seq: number} | null;
   flash: number;               // bumped by "locate this device"
   desktop: DesktopState | null;
+  np: NowPlaying | null;
 }
 
 export const appStore = createStore<AppState>(() => ({
@@ -100,6 +119,7 @@ export const appStore = createStore<AppState>(() => ({
   toast: null,
   flash: 0,
   desktop: null,
+  np: null,
 }));
 
 function same(a: unknown, b: unknown): boolean {

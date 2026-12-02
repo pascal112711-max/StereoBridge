@@ -8,6 +8,7 @@ import { useApp, type FxPref } from '../engine/store';
 import { PickStage } from '../room/PickStage';
 import { Icon, Range, Rich, Segmented, Switch } from './controls';
 import { ConnectButton, SourceBanner, Tips, cls } from './shared';
+import { LyricsStage } from './LyricsStage';
 
 function useRole(): {cur: Role; running: boolean} {
   const running = useApp(s => s.running), role = useApp(s => s.role), sessionRole = useApp(s => s.sessionRole);
@@ -248,6 +249,7 @@ export function DevicePage() {
             : tr(' 当前浏览器在 http 下无法自动保持常亮，请把系统自动锁屏时间调长。', ' This browser cannot keep the screen on over http - set a long auto-lock time.')}</span>
         </p>
       </footer>
+      <LyricsStage />
     </>
   );
 }

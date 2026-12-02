@@ -82,6 +82,9 @@ try {
         --version-file $versionFile `
         --add-data "$(Join-Path $root 'web');web" `
         --collect-data soundcard `
+        --collect-submodules winrt `
+        --hidden-import winrt.windows.media.control --hidden-import winrt.windows.storage.streams `
+        --hidden-import winrt.windows.foundation --hidden-import winrt.windows.foundation.collections `
         --distpath $dist --workpath (Join-Path $build 'work') --specpath $build `
         (Join-Path $root 'server.py')
     if ($LASTEXITCODE -ne 0) { Write-SB 'PyInstaller failed.' 'Red'; exit 1 }
