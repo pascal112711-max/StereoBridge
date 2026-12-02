@@ -221,7 +221,10 @@ def test_a_device_that_never_plays_does_not_push_everybodys_buffer_up():
             a.say(type="stats", rtt=3, ahead=None, glitches=g, state="x", code="buffering")
             await asyncio.sleep(0.02)
         assert not b.glitch_events and not await b.auto_buffer_tick(time.monotonic())
-        a.say(type="stats", rtt=3, ahead=300, glitches=1205, state="x", code="playing")   # plays, then drops out
+        a.say(type="stats", rtt=3, ahead=300, glitches=1205, state="x", code="playing")   # back: the stall's
+        await asyncio.sleep(0.02)                                                           # glitches do not count
+        assert not b.glitch_events
+        a.say(type="stats", rtt=3, ahead=300, glitches=1205, state="x", code="playing")
         await asyncio.sleep(0.02)
         a.say(type="stats", rtt=3, ahead=None, glitches=1210, state="x", code="buffering")
         await asyncio.sleep(0.02)
@@ -293,6 +296,12 @@ def test_buffer_does_not_glide_back_to_a_level_that_just_failed():
         assert await b.auto_buffer_tick(after + 1) and s.delay_ms == 800           # failed again ...
         assert not await b.auto_buffer_tick(after + srv.FLOOR_HOLD_S + 60)         # ... now held twice as long
         assert await b.auto_buffer_tick(after + 2 * srv.FLOOR_HOLD_S + 60) and s.delay_ms == 750
+        holds = []                                                                 # a burst of raises in a row:
+        for k in range(3):                                                         # the hold grows once (it had
+            b.glitch_events.append((after + 2000 + 10 * k, 5))                     # glided down), not per step
+            assert await b.auto_buffer_tick(after + 2000 + 10 * k)
+            holds.append(b.floor_hold)
+        assert holds[0] == holds[1] == holds[2]
         ctl, _ = await connect(b, "10.0.40.2", "CONTROL")
         b.glitch_events.append((after + 3000, 5))
         await b.auto_buffer_tick(after + 3000)

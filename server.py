@@ -439,6 +439,7 @@ class StereoBridge:
         self.floor_ms = 0                          # lowest buffer that is known to be needed (see FLOOR_HOLD_S)
         self.floor_until = 0.0
         self.floor_hold = FLOOR_HOLD_S
+        self.lowered_since_raise = False
         self.last_glitch_at = 0.0
         self.auto_raises = 0
         self.auto_lowers = 0
@@ -1018,8 +1019,6 @@ class StereoBridge:
             peer.diag = clean
         g = _num(obj.get("glitches"), 0, 1e9)
         now = time.monotonic()
-        if peer.ahead is not None:                     # the page only reports `ahead` while it is playing
-            peer.last_playing = now
         if g is not None:
             g = int(g)
             # first report only sets the baseline; warm-up and the PC's own stream interruptions do not count
@@ -1027,6 +1026,10 @@ class StereoBridge:
                 self.glitch_events.append((now, g - peer.glitches))
                 self.last_glitch_at = now
             peer.glitches = g
+        # after the glitches: a device coming back from a long stall reports them all at once, and those
+        # belong to the stall (its own problem), not to the network
+        if peer.ahead is not None:                     # the page only reports `ahead` while it is playing
+            peer.last_playing = now
         peer.last_stats = now
 
     def counts_glitches(self, peer: Peer, now: float) -> bool:
@@ -1043,6 +1046,7 @@ class StereoBridge:
         if obj.get("delay", obj.get("delay_ms")) is not None:
             # a delay chosen by hand: the automatic buffer starts afresh from it
             self.floor_ms, self.floor_until, self.floor_hold = 0, 0.0, FLOOR_HOLD_S
+            self.lowered_since_raise = False
         changed = self.settings.apply(obj)
         if not changed:
             return
@@ -1173,9 +1177,12 @@ class StereoBridge:
         if (s.auto_buffer and recent >= 3 and now - self.last_raise > 8.0 and s.delay_ms < DELAY_MAX):
             s.delay_ms = min(DELAY_MAX, s.delay_ms + 50)
             self.last_raise = now
-            # the level below did not hold: keep at least this one for a while, longer each time
+            # the level below did not hold: keep at least this one for a while - longer each time the buffer
+            # glided down and had to come back up (a see-saw), not for every step of one burst of dropouts
+            if self.lowered_since_raise:
+                self.floor_hold = min(FLOOR_HOLD_MAX_S, self.floor_hold * 2)
+            self.lowered_since_raise = False
             self.floor_ms, self.floor_until = s.delay_ms, now + self.floor_hold
-            self.floor_hold = min(FLOOR_HOLD_MAX_S, self.floor_hold * 2)
             self.auto_raises += 1
             self.auto_note = f"检测到卡顿，已自动把共享缓冲提高到 {s.delay_ms} ms"
             self.auto_note_en = f"Dropouts detected: the shared buffer was raised to {s.delay_ms} ms"
@@ -1190,6 +1197,7 @@ class StereoBridge:
                 and now - self.last_lower > LOWER_GAP_S):
             s.delay_ms = max(lowest, s.delay_ms - LOWER_STEP_MS)
             self.last_lower = now
+            self.lowered_since_raise = True
             self.auto_lowers += 1
             self.auto_note = (f"网络已稳定，共享缓冲正在平滑降回 {s.delay_ms} ms"
                               f"（你设定的是 {s.delay_base} ms）")
