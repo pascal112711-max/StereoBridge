@@ -3,7 +3,7 @@
 import { srv, useTr } from '../i18n';
 import { fmtTrim, hasLfe, send, sendSet, setDelay } from '../engine/engine';
 import { OPTIONAL, ROLES, isPair, PAIRS, roleLabel, roleName, type Channel } from '../engine/roles';
-import { useApp, type CtlState, type DeviceInfo } from '../engine/store';
+import { useApp, type CtlState, type DeviceInfo, type LocalCentre } from '../engine/store';
 import { RoomCard } from '../room/RoomCard';
 import { Icon, Range, Switch, useLive } from './controls';
 import { ConnectButton, SourceBanner, Tips, cls } from './shared';
@@ -72,6 +72,7 @@ function ChannelCard({ch}: {ch: Channel}) {
                                            'When on, the bass below 120 Hz of every channel also goes to the subwoofer (what an AV receiver does), so plain stereo has bass too; when off, it only plays the LFE channel of 5.1 / 7.1.')}</p>
         </>
       )}
+      {ch === 'FC' && ctl && ctl.local && ctl.local.available && <LocalCentreRow local={ctl.local} />}
       <div className="ch-btns">
         <button type="button" className={cls('btn', muted && 'warn-on')} data-act="mute" aria-pressed={muted}
                 onClick={() => send({type: 'set', mute: {[ch]: !muted}})}>{muted ? tr('已静音', 'Muted') : tr('静音', 'Mute')}</button>
@@ -82,6 +83,34 @@ function ChannelCard({ch}: {ch: Channel}) {
              `RTT ${ms(d.rtt)} · buffer ${ms(d.ahead)} · output ${ms(d.latency)} · dropouts ${d.glitches}${lim}`)
         : emptyStat(tr)}</div>
     </div>
+  );
+}
+
+/** The centre on this PC's own sound card, played by the service itself (no browser page needed). */
+function LocalCentreRow({local}: {local: LocalCentre}) {
+  const tr = useTr();
+  const outputs = local.outputs || [];
+  const choice = local.choice || '';
+  const err = srv(local, 'error');
+  return (
+    <>
+      <label className="sw-row"><span className="bass-label">{tr('电脑本机播放', 'Play on this PC')}</span>
+        <Switch dataK="localfc" checked={!!local.on} remote onChange={(v) => send({type: 'set', local_fc: v})} /></label>
+      {local.on && (
+        <select className="local-out" data-k="localdev" value={outputs.includes(choice) ? choice : ''}
+                aria-label={tr('本机播放中置用的声卡', 'Sound card for the centre on this PC')}
+                onChange={(e) => send({type: 'set', local_fc_device: e.target.value})}>
+          <option value="">{tr('自动（真实扬声器，不是被捕获的声卡）', 'Automatic (real speakers, not the captured card)')}</option>
+          {outputs.map(n => <option key={n} value={n}>{n}</option>)}
+        </select>
+      )}
+      <p className={cls('hint bass-hint', err && 'bad')}>{err
+        ? err
+        : local.on && local.device
+          ? tr(`服务直接在“${local.device}”上播放中置，不用打开网页。`, `The service plays the centre on “${local.device}” itself, no page needed.`)
+          : tr('由 exe 直接在电脑的声卡上播放中置，和手机一样同步、可校准。不会用正在被捕获的声卡（那会产生回声）。',
+               'The exe plays the centre on a sound card of this PC itself, in sync and calibrated like the phones. Never on the card being captured (that would echo).')}</p>
+    </>
   );
 }
 

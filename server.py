@@ -36,6 +36,7 @@ from pathlib import Path
 import numpy as np
 from aiohttp import WSMsgType, web
 
+import local_out
 import qr
 import surround as sr
 from surround import ALL_INDEX, ALL_ROLES, ROLE_INDEX, ROLES
@@ -232,6 +233,8 @@ class Settings:
         self.master = 1.0              # master volume: multiplies every channel, keeps their balance
         self.master_mute = False
         self.bass_redirect = True      # subwoofer also plays the main channels' bass below 120 Hz
+        self.local_fc = False          # the PC itself plays the centre channel on one of its sound cards
+        self.local_fc_device = ""      # ... on this one ("" = a real sound card that is not being captured)
         # Measured by the microphone calibration: how much later than their nominal moment (shared buffer +
         # channel offset) the devices really sound, on average.  None until a calibration has run.  Only the
         # server sets it (see run_calibration); it is not a setting the panel can send.
@@ -244,7 +247,7 @@ class Settings:
                 "auto_buffer": self.auto_buffer,
                 "gain": dict(self.gain), "mute": dict(self.mute), "trim": dict(self.trim),
                 "master": self.master, "master_mute": self.master_mute, "bass_redirect": self.bass_redirect,
-                "av_extra_ms": self.av_extra_ms}
+                "av_extra_ms": self.av_extra_ms, "local_fc": self.local_fc, "local_fc_device": self.local_fc_device}
 
     def load(self) -> None:
         if not self.path or not self.path.exists():
@@ -316,6 +319,14 @@ class Settings:
         if isinstance(bass, bool) and bass != self.bass_redirect:
             self.bass_redirect = bass
             changed.add("bass")
+        lf = obj.get("local_fc")
+        if isinstance(lf, bool) and lf != self.local_fc:
+            self.local_fc = lf
+            changed.add("local")
+        dev = obj.get("local_fc_device")
+        if isinstance(dev, str) and len(dev) <= 200 and dev != self.local_fc_device:
+            self.local_fc_device = dev
+            changed.add("local")
         trims = obj.get("trim")
         if isinstance(trims, dict):
             for ch, v in trims.items():
@@ -463,6 +474,9 @@ class StereoBridge:
         self.https_port = 0                        # the page is also served over https on this port (0: not)
         self.started_at = time.monotonic()
         self._save_handle: asyncio.TimerHandle | None = None
+        self.capture_name: str | None = None       # the device being captured (never played on: echo)
+        self.local = local_out.LocalCenter(self.local_frame, lambda: self.capture_name, self.local_changed)
+        self.local.configure(self.settings.local_fc, self.settings.local_fc_device)
 
     # ------------------------------------------------------------------ audio pipeline (capture thread)
     def refresh_gain_vec(self) -> None:
@@ -532,6 +546,8 @@ class StereoBridge:
         self.frames_sent += 1
         self.clock.update(first_frame, first_ms)
         self.frame_cursor += n
+        if split and self.local.active:
+            self.local.core.push(first_frame, four[:, 4].copy())
         if listening:                                        # nobody connected: nothing to pack or to send
             assert self.loop is not None
             self.loop.call_soon_threadsafe(self.publish, sr.pack_roles(four, first_frame, first_ms, listening))
@@ -574,6 +590,7 @@ class StereoBridge:
             speaker, mic = find_loopback(sc)
             native = native_channels(mic, speaker)
             print(f"[AUDIO] Capturing system output: {speaker.name} ({native} channels)", flush=True)
+            self.capture_name = speaker.name
             ident = getattr(speaker, "id", None)
             speaker_ch = getattr(speaker, "channels", None)
 
@@ -898,6 +915,10 @@ class StereoBridge:
                 "trims": dict(s.trim), "snap": snap, "glide": glide, "source": self.source.to_dict()}
 
     async def broadcast_config(self, snap: bool = False, glide: bool = False) -> None:
+        if glide:
+            self.local.core.glide = True
+        elif snap:
+            self.local.core.jump()
         await self.broadcast(tuple(self.clients) + tuple(self.controllers), self.config_payload(snap, glide))
 
     # ------------------------------------------------------------------ settings persistence
@@ -945,11 +966,22 @@ class StereoBridge:
                     "state": p.state, "code": p.code, "kind": p.kind, "swap": p.swap, "diag": p.diag,
                     "age": round(now - p.last_stats, 1) if p.last_stats else None}
                    for p in sorted(self.clients, key=lambda p: p.ident)]
+        lc = self.local
+        if lc.active:
+            devices.append({"id": 0, "role": "FC", "label": lc.device,
+                            "ip": T("本机", "this PC"), "rtt": 0, "ahead": lc.core.ahead_ms(),
+                            "latency": round(lc.latency_ms), "glitches": lc.core.glitches,
+                            "state": "", "code": "playing" if lc.playing else "buffering", "kind": "desktop",
+                            "swap": None, "diag": {"eng": "local", "gaps": lc.core.gaps}, "age": 0})
         red = self.limiter.reduction_db
         return {"type": "state", "source": self.source.to_dict(), "settings": self.settings.to_dict(),
                 "levels": {ch: round(float(lv[i]), 3) for i, ch in enumerate(ALL_ROLES)},
                 "limit": {ch: round(float(red[i]), 1) for i, ch in enumerate(ALL_ROLES)},
                 "devices": devices, "calibration": dict(self.cal), "demo": self.demo, "av": self.av_sync(),
+                "local": {"available": not self.demo, "on": self.settings.local_fc, "device": lc.device,
+                          "choice": self.settings.local_fc_device, "capture": self.capture_name,
+                          "outputs": [n for n in lc.outputs if n != self.capture_name],
+                          "error": lc.error, "error_en": lc.error_en},
                 "auto": {"raises": self.auto_raises, "lowers": self.auto_lowers, "note": self.auto_note,
                          "note_en": self.auto_note_en}}
 
@@ -992,7 +1024,7 @@ class StereoBridge:
     def refresh_optional_roles(self) -> None:
         """FC / LFE are only split out of the main channels while such a device is connected, and only
         the packets that some device receives are built at all."""
-        self.listening = frozenset(p.role for p in self.clients)
+        self.listening = frozenset(p.role for p in self.clients) | ({"FC"} if self.local.active else set())
         self.fc_active = "FC" in self.listening
         lfe = "LFE" in self.listening
         if lfe and not self.lfe_active:
@@ -1033,6 +1065,20 @@ class StereoBridge:
             peer.last_playing = now
         peer.last_stats = now
 
+    def local_frame(self, heard_ms: float) -> float | None:
+        """The PC's own centre (local thread): the source frame that must sound at PC time heard_ms - the
+        same moment every device plays it at (shared buffer + the centre's offset)."""
+        off = self.clock.offset
+        if off is None:
+            return None
+        target = max(60, self.settings.delay_ms + self.settings.trim.get("FC", 0))
+        return (heard_ms - target - off) * RATE / 1000.0
+
+    def local_changed(self) -> None:
+        """The PC's own centre started or stopped (local thread): build the centre column for it or not."""
+        if self.loop is not None and not self.loop.is_closed():
+            self.loop.call_soon_threadsafe(self.refresh_optional_roles)
+
     def counts_glitches(self, peer: Peer, now: float) -> bool:
         """Do this device's new glitches say something about the network (and so about the shared buffer)?
         Not in its first JOIN_GRACE_S (clock sync still converging, playhead settling), and not while or
@@ -1057,6 +1103,8 @@ class StereoBridge:
         dropouts took minutes (and with a Bluetooth speaker or a large Android output buffer that is
         several hundred ms)."""
         lats = [p.latency for p in self.clients if p.latency is not None and now - p.last_stats < 5.0]
+        if self.local.active:
+            lats.append(self.local.latency_ms)
         if not lats:
             return 0
         need = max(lats) + self.capture_lag_ms + LATENCY_MARGIN_MS
@@ -1072,6 +1120,8 @@ class StereoBridge:
             return
         self.schedule_save()
         self.refresh_gain_vec()
+        if "local" in changed:
+            self.local.configure(self.settings.local_fc, self.settings.local_fc_device)
         if changed & {"delay", "trim", "bass"}:
             await self.broadcast_config()
 
@@ -1255,7 +1305,7 @@ class StereoBridge:
 
     # ------------------------------------------------------------------ microphone calibration
     def present_channels(self) -> list[str]:
-        roles = {p.role for p in self.clients}
+        roles = {p.role for p in self.clients} | ({"FC"} if self.local.active else set())
         return [ch for ch in ALL_ROLES if any(ch in _channel_set(r) for r in roles)]
 
     def start_calibration(self) -> None:
@@ -1382,6 +1432,8 @@ class StereoBridge:
             target = self.generator4 if self.demo_kind == "quad" else self.generator
         self.capture_thread = threading.Thread(target=target, daemon=True, name="AudioCapture")
         self.capture_thread.start()
+        if not self.demo:
+            self.local.start()
         self.tasks += [asyncio.create_task(self.auto_buffer_loop()), asyncio.create_task(self.state_loop())]
 
     async def cleanup(self, app: web.Application) -> None:
@@ -1394,6 +1446,7 @@ class StereoBridge:
             await peer.ws.close()
         if self.capture_thread:
             await asyncio.to_thread(self.capture_thread.join, 1.5)
+        await asyncio.to_thread(self.local.close)
 
     def make_app(self) -> web.Application:
         app = web.Application()

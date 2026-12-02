@@ -29,6 +29,12 @@ export interface CtlState {
   auto?: {raises?: number; lowers?: number; note?: string; note_en?: string};
   /** A/V sync: how much later than the PC's picture the devices sound (= how far a player must advance its audio). */
   av?: {ms?: number; buffer?: number; trim?: number; capture?: number; measured?: number | null; calibrated?: boolean};
+  /** The PC itself playing the centre channel on one of its sound cards (never the captured one). */
+  local?: LocalCentre;
+}
+export interface LocalCentre {
+  available?: boolean; on?: boolean; device?: string | null; choice?: string; capture?: string | null;
+  outputs?: string[]; error?: string | null; error_en?: string | null;
 }
 export interface JoinItem { url: string; rows?: string[] }
 export interface Status { cls: 'idle' | 'ok' | 'warn' | 'bad'; label: string; hint: string; code: string }
