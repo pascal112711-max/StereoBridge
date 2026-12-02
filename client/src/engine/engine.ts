@@ -120,14 +120,14 @@ function playTime(e: AudioEvent): number {
   else{ playClock += step; playClock += (measured - playClock) * 0.02; }
   return playClock;
 }
-// getOutputTimestamp() is the exact answer where it works, but some Android builds report a contextTime that
-// falls further and further behind (or a stale timestamp): the "heard" time then runs seconds into the future,
-// every sample is "not here yet" and the device plays almost nothing while the PC keeps raising everybody's
-// buffer.  A reading is used only while it is plausible (heard 0..TS_MAX_MS after now, fresh) and steady; if
-// it keeps failing, or keeps moving the map, it is switched off for this context and the device falls back to
-// currentTime + the reported output latency.
-const TS_MAX_MS = 1000;
-let tsBad = 0, tsOff = false, mapResets: number[] = [];
+// getOutputTimestamp() is the exact answer, and it is followed even when the device's real output latency
+// changes (Bluetooth, a phone growing its output buffer): that is what keeps the device in sync.  Only an
+// absurd reading (heard more than TS_MAX_MS after now, before now, or a stale timestamp) is ignored; if
+// nothing but absurd readings come, the timestamp is switched off for this context and the device falls back
+// to currentTime + the reported output latency.  (A 1 s limit once took a phone whose latency really was
+// just over 1 s for broken, and moved it by almost a second.)
+const TS_MAX_MS = 3000;
+let tsBad = 0, tsOff = false;
 const clockDiag = {ts: -1, fb: -1, tsage: -1, tslag: -1};     // ms, sent with the stats (diagnosis)
 /** Update the smoothed map from the audio clock to performance.now() (when a sample is heard). */
 function updateCtxMap(): void {
@@ -143,27 +143,20 @@ function updateCtxMap(): void {
         const tm = ts.performanceTime! - ts.contextTime! * 1000, lat = tm + t - now, age = now - ts.performanceTime!;
         clockDiag.ts = Math.round(lat); clockDiag.tsage = Math.round(age); clockDiag.tslag = Math.round(t - ts.contextTime! * 1000);
         if(lat > -20 && lat < TS_MAX_MS && age < 500){ m = tm; tsBad = 0; }
-        else if(++tsBad >= 10) distrustTimestamps();
+        else if(++tsBad >= 20) distrustTimestamps();
       }
     }
     if(m === null) m = now - t + fbLat;
   }catch{ m = null; }
   if(m !== null && isFinite(m)){
     // first, or the output path really changed (e.g. Bluetooth): start again
-    if(ctxMap === null || (Math.abs(m - ctxMap) > 80 && ++ctxMapMiss >= 8)){
-      if(ctxMap !== null && !tsOff){
-        const now = performance.now();
-        mapResets = mapResets.filter(x => now - x < 60000); mapResets.push(now);
-        if(mapResets.length >= 2){ distrustTimestamps(); return; }   // a map that keeps moving is no map
-      }
-      ctxMap = m; ctxMapMiss = 0; ctxMapN = 1;
-    }
+    if(ctxMap === null || (Math.abs(m - ctxMap) > 80 && ++ctxMapMiss >= 8)){ ctxMap = m; ctxMapMiss = 0; ctxMapN = 1; }
     // the first 50 readings are averaged (settled within seconds), then a slow average follows drift
     else if(Math.abs(m - ctxMap) <= 80){ ctxMapMiss = 0; ctxMap += (m - ctxMap) * Math.max(0.02, 1 / ++ctxMapN); }
   }
 }
 function distrustTimestamps(): void {
-  tsOff = true; tsBad = 0; mapResets = [];
+  tsOff = true; tsBad = 0;
   ctxMap = null; ctxMapMiss = 0; ctxMapN = 0;
   player.jump();
   if(engineMode === 'worklet') toWorklet({t: 'jump'});
@@ -315,7 +308,7 @@ function openAudio(): void {
   try{ ctx = new AC({latencyHint: OUT_MODE, sampleRate: RATE}); }
   catch{ ctx = new AC({latencyHint: OUT_MODE}); }
   lastPbt = null; underruns = []; outUnderruns = 0; player.limGain = 1; ctxMap = null; ctxMapMiss = 0; ctxMapN = 0; playClock = null;
-  tsOff = false; tsBad = 0; mapResets = [];
+  tsOff = false; tsBad = 0;
   engineMode = 'script'; wstats = null;
   const c = ctx;
   ctx.onstatechange = () => {
@@ -328,9 +321,13 @@ function openAudio(): void {
   else openScript(c);
 }
 // https pages (a "secure context") get the browser's audio thread; `?audio=legacy` forces the old path.
+// Android Chrome stays on the old path: on a real phone its AudioWorklet output latency kept changing by
+// hundreds of ms while playing (450 ms -> over 1 s), and every change moved that phone against the others.
+// `?audio=worklet` still forces the audio thread there.
 function workletPossible(c: AudioContext): boolean {
-  return !!(window.isSecureContext && c.audioWorklet && typeof AudioWorkletNode !== 'undefined')
-    && !/[?&]audio=legacy\b/.test(location.search);
+  if(/[?&]audio=legacy\b/.test(location.search)) return false;
+  if(/Android/i.test(navigator.userAgent) && !/[?&]audio=worklet\b/.test(location.search)) return false;
+  return !!(window.isSecureContext && c.audioWorklet && typeof AudioWorkletNode !== 'undefined');
 }
 function openScript(c: AudioContext): void {
   if(ctx !== c) return;

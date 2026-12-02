@@ -915,7 +915,8 @@ class DirectDevice(Device):
     exercise the audio-thread path.)"""
 
     async def open(self, connect=True):
-        self.ctx = await self.browser.new_context(viewport=self.size, locale=self.locale, ignore_https_errors=True)
+        self.ctx = await self.browser.new_context(viewport=self.size, locale=self.locale, ignore_https_errors=True,
+                                                **({"user_agent": self.user_agent} if self.user_agent else {}))
         if getattr(self, "init", None):
             await self.ctx.add_init_script(self.init)
         self.page = await self.ctx.new_page()
@@ -1001,6 +1002,14 @@ async def scenario_worklet(_browser):
             cap = await task
             check("页面主线程卡住 300 ms 时，音频线程照样连续播放", ticks(cap)[0] == 0 and abs(dom(cap["l"]) - 440) < 8,
                   f"seams={ticks(cap)} f={dom(cap['l']):.0f}")
+            droid = DirectDevice(browser, None, "Galaxy", "FC", "", url=secure, user_agent=(
+                "Mozilla/5.0 (Linux; Android 14; SM-S918B) AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/131.0.0.0 Mobile Safari/537.36"))
+            await droid.open()
+            await asyncio.sleep(1.5)
+            eng = await droid.ev("()=>__sb.engine.engine")
+            check("安卓手机的 https 页面仍用原来的播放方式（它的音频线程输出延迟在播放中漂移）", eng == "script", eng)
+            await droid.ctx.close()
             tip = await plain.ev("()=>document.body.innerText")
             check("http 页面提示改用 https 地址获得更稳的同步", f"https://sbpc.test:{https_port}/" in tip, tip[:160])
             errs = {d.name: d.errors for d in devs + [plain] if d.errors}
