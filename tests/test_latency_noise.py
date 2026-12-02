@@ -207,6 +207,28 @@ def test_warm_up_and_stream_interruptions_do_not_raise_the_buffer():
     run(go())
 
 
+def test_a_device_that_never_plays_does_not_push_everybodys_buffer_up():
+    """A phone with a broken audio clock misses audio in every block, however big the buffer: it must not
+    drive the shared buffer to the maximum (real case: an Android phone took it from 220 to 1170 ms)."""
+    async def go():
+        b = make()
+        a, _ = await connect(b, "10.0.9.2", "FL")
+        a.say(type="stats", rtt=3, ahead=None, glitches=0, state="x", code="buffering")
+        await asyncio.sleep(0.02)
+        peer = next(iter(b.clients))
+        peer.joined -= srv.JOIN_GRACE_S
+        for g in (400, 800, 1200):
+            a.say(type="stats", rtt=3, ahead=None, glitches=g, state="x", code="buffering")
+            await asyncio.sleep(0.02)
+        assert not b.glitch_events and not await b.auto_buffer_tick(time.monotonic())
+        a.say(type="stats", rtt=3, ahead=300, glitches=1205, state="x", code="playing")   # plays, then drops out
+        await asyncio.sleep(0.02)
+        a.say(type="stats", rtt=3, ahead=None, glitches=1210, state="x", code="buffering")
+        await asyncio.sleep(0.02)
+        assert await b.auto_buffer_tick(time.monotonic()) and b.settings.delay_ms == 500
+    run(go())
+
+
 # ----------------------------------------------------------------------------- A/V sync figure
 def test_av_sync_is_buffer_plus_offsets_plus_capture_until_calibrated():
     async def go():

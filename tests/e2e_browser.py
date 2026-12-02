@@ -191,7 +191,7 @@ class Device:
         """The AudioWorklet's output, block by block (128 frames), with each block's playhead and the wall
         time at which that block is heard (from the page's audio-clock -> performance.now() mapping)."""
         await self.ev("""()=>{const c=window.__wc={l:[],r:[],wall:[],heads:[],pbt:[]};
-          __sb.engine.capture(m=>{const ts=ctx.getOutputTimestamp();c.l.push(m.l);c.r.push(m.r);c.heads.push(m.heads);
+          __sb.engine.capture(m=>{const ts=(AudioContext.prototype.__real||ctx.getOutputTimestamp).call(ctx);c.l.push(m.l);c.r.push(m.r);c.heads.push(m.heads);
             c.pbt.push(m.ctxTime);c.wall.push(performance.timeOrigin+ts.performanceTime+(m.ctxTime-ts.contextTime)*1000)})}""")
         await asyncio.sleep(seconds)
         cap = await self.ev("""()=>{__sb.engine.capture(null);const c=__wc;
@@ -894,6 +894,20 @@ async def scenario_perf(browser):
 
 
 # ----------------------------------------------------------------------------- scenario 6: https -> audio thread
+BROKEN_TIMESTAMP = """(() => {
+  const P = AudioContext.prototype, orig = P.getOutputTimestamp;
+  P.__real = orig;                     // what the test itself measures with
+  let t0 = null, frozen = null;
+  P.getOutputTimestamp = function(){
+    const r = orig.call(this), now = performance.now();
+    if(t0 === null) t0 = now;
+    if(now - t0 < 1500 || !r.contextTime) return r;
+    if(frozen === null) frozen = r.contextTime;
+    return {contextTime: frozen, performanceTime: r.performanceTime};
+  };
+})();"""
+
+
 class DirectDevice(Device):
     """A page talking to a REAL server.py process over the network (no routing): its https page, its
     self-signed certificate (accepted, as a user does with "Advanced -> Proceed") and its wss websocket.
@@ -902,6 +916,8 @@ class DirectDevice(Device):
 
     async def open(self, connect=True):
         self.ctx = await self.browser.new_context(viewport=self.size, locale=self.locale, ignore_https_errors=True)
+        if getattr(self, "init", None):
+            await self.ctx.add_init_script(self.init)
         self.page = await self.ctx.new_page()
         self.page.on("pageerror", lambda e: self.errors.append(str(e)))
         self.page.on("console", lambda m: self.errors.append(m.text) if m.type == "error" else None)
@@ -946,6 +962,9 @@ async def scenario_worklet(_browser):
         secure = f"https://sbpc.test:{https_port}/"
         fl = DirectDevice(browser, None, "iPhone", "FL", "", url=secure)
         fr = DirectDevice(browser, None, "Android", "FR", "", url=secure)
+        # Like a real Android phone: after a while its getOutputTimestamp() contextTime stops moving while
+        # performanceTime goes on, so the "heard" time runs off into the future.
+        fr.init = BROKEN_TIMESTAMP
         rear = DirectDevice(browser, None, "MatePad", "REAR", "", 900, 1500, url=secure)
         plain = DirectDevice(browser, None, "Old phone", "SL", "", url=f"http://sbpc.test:{http_port}/")
         devs = [fl, fr, rear]
@@ -957,7 +976,13 @@ async def scenario_worklet(_browser):
             engines = [await d.ev("()=>__sb.engine.engine") for d in devs + [plain]]
             check("https 页面使用音频线程（AudioWorklet），http 页面仍用原来的方式",
                   engines == ["worklet", "worklet", "worklet", "script"], str(engines))
-            await asyncio.sleep(1.0)
+            t0 = time.monotonic()
+            while time.monotonic() - t0 < 15 and not (await fr.ev("()=>__sb.engine.clock"))["off"]:
+                await asyncio.sleep(0.2)
+            clock = await fr.ev("()=>__sb.engine.clock")
+            check("音频输出时间戳失真的安卓手机：几秒内自动改用备用时钟", clock["off"] is True,
+                  f"{clock} after {time.monotonic() - t0:.1f} s")
+            await asyncio.sleep(2.0)
             caps = dict(zip("fl fr rear".split(), await asyncio.gather(*[d.capture_worklet(2.5) for d in devs])))
             f = {k: (dom(c["l"]), dom(c["r"]), level(c["l"])) for k, c in caps.items()}
             check("音频线程播放正确：FL 440 Hz、FR 660 Hz、平板左 SL 880 / 右 SR 1320 Hz",

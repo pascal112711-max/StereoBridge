@@ -166,6 +166,7 @@ MAX_COALESCE = 10
 # once every device has played without a glitch for STABLE_S seconds.  Each 50 ms step takes the devices
 # ~25 s to glide through (0.2 % speed), so LOWER_GAP_S is just above that.  (It used to take 60 s + 45 s per
 # step: after a few raises the buffer - and the latency - practically never came back down.)
+STUCK_S = 10                   # a device that has not played for this long does not steer the shared buffer
 STABLE_S = 30.0
 LOWER_STEP_MS = 50
 LOWER_GAP_S = 30.0
@@ -203,7 +204,7 @@ REOPEN_WAIT_S = 0.3            # after the default device changed: silence for t
 # earlier (VLC: J key, 50 ms per press), which puts picture and sound back together.
 MIC_INPUT_MS = 10.0            # typical Windows shared-mode microphone latency, part of every calibration reading
 AV_EXTRA_LIMIT = 500.0         # a calibration result beyond this is not believed
-DIAG_KEYS = ("sr", "buf", "under", "fx", "ver", "ceil", "mode", "eng")
+DIAG_KEYS = ("sr", "buf", "under", "fx", "ver", "ceil", "mode", "eng", "ts", "fb", "tsage", "tslag", "clk")
 ROLE_ALIASES = {"L": "FL", "R": "FR"}  # protocol v1 clients (two-phone stereo)
 
 
@@ -350,6 +351,7 @@ class Peer:
     swap: bool | None = None           # stereo-pair devices: left/right swapped on the device
     diag: dict | None = None           # the page's audio output: sample rate, buffer, underruns, effects level
     last_stats: float = 0.0
+    last_playing: float = 0.0          # last stats report in which the device was playing (it reports `ahead`)
     joined: float = field(default_factory=time.monotonic)
 
     @property
@@ -1016,6 +1018,8 @@ class StereoBridge:
             peer.diag = clean
         g = _num(obj.get("glitches"), 0, 1e9)
         now = time.monotonic()
+        if peer.ahead is not None:                     # the page only reports `ahead` while it is playing
+            peer.last_playing = now
         if g is not None:
             g = int(g)
             # first report only sets the baseline; warm-up and the PC's own stream interruptions do not count
@@ -1028,9 +1032,12 @@ class StereoBridge:
     def counts_glitches(self, peer: Peer, now: float) -> bool:
         """Do this device's new glitches say something about the network (and so about the shared buffer)?
         Not in its first JOIN_GRACE_S (clock sync still converging, playhead settling), and not while or
-        just after the PC's own stream was interrupted (the device simply had no audio to play)."""
+        just after the PC's own stream was interrupted (the device simply had no audio to play), and not
+        from a device that has not played at all for STUCK_S: one that misses audio in every block has a
+        problem of its own (e.g. a wrong audio clock) that no shared buffer can fix - counting it would only
+        push everybody's delay up to the maximum."""
         return (now - peer.joined >= JOIN_GRACE_S and not self.stream_down
-                and now >= self.glitch_quiet_until)
+                and now >= self.glitch_quiet_until and now - peer.last_playing < STUCK_S)
 
     async def handle_set(self, obj: dict) -> None:
         if obj.get("delay", obj.get("delay_ms")) is not None:

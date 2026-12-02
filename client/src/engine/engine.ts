@@ -120,24 +120,53 @@ function playTime(e: AudioEvent): number {
   else{ playClock += step; playClock += (measured - playClock) * 0.02; }
   return playClock;
 }
+// getOutputTimestamp() is the exact answer where it works, but some Android builds report a contextTime that
+// falls further and further behind (or a stale timestamp): the "heard" time then runs seconds into the future,
+// every sample is "not here yet" and the device plays almost nothing while the PC keeps raising everybody's
+// buffer.  A reading is used only while it is plausible (heard 0..TS_MAX_MS after now, fresh) and steady; if
+// it keeps failing, or keeps moving the map, it is switched off for this context and the device falls back to
+// currentTime + the reported output latency.
+const TS_MAX_MS = 1000;
+let tsBad = 0, tsOff = false, mapResets: number[] = [];
+const clockDiag = {ts: -1, fb: -1, tsage: -1, tslag: -1};     // ms, sent with the stats (diagnosis)
 /** Update the smoothed map from the audio clock to performance.now() (when a sample is heard). */
 function updateCtxMap(): void {
   if(!ctx) return;
   let m: number | null = null;
   try{
-    const c = ctx;
-    if(c.getOutputTimestamp){
+    const c = ctx, now = performance.now(), t = c.currentTime * 1000;
+    const fbLat = (c.outputLatency || c.baseLatency || 0) * 1000;
+    clockDiag.fb = Math.round(fbLat);
+    if(c.getOutputTimestamp && !tsOff){
       const ts = c.getOutputTimestamp();
-      if(ts && ts.performanceTime! > 0 && ts.contextTime! > 0) m = ts.performanceTime! - ts.contextTime! * 1000;
+      if(ts && ts.performanceTime! > 0 && ts.contextTime! > 0){
+        const tm = ts.performanceTime! - ts.contextTime! * 1000, lat = tm + t - now, age = now - ts.performanceTime!;
+        clockDiag.ts = Math.round(lat); clockDiag.tsage = Math.round(age); clockDiag.tslag = Math.round(t - ts.contextTime! * 1000);
+        if(lat > -20 && lat < TS_MAX_MS && age < 500){ m = tm; tsBad = 0; }
+        else if(++tsBad >= 10) distrustTimestamps();
+      }
     }
-    if(m === null) m = performance.now() - c.currentTime * 1000 + (c.outputLatency || c.baseLatency || 0) * 1000;
+    if(m === null) m = now - t + fbLat;
   }catch{ m = null; }
   if(m !== null && isFinite(m)){
     // first, or the output path really changed (e.g. Bluetooth): start again
-    if(ctxMap === null || (Math.abs(m - ctxMap) > 80 && ++ctxMapMiss >= 8)){ ctxMap = m; ctxMapMiss = 0; ctxMapN = 1; }
+    if(ctxMap === null || (Math.abs(m - ctxMap) > 80 && ++ctxMapMiss >= 8)){
+      if(ctxMap !== null && !tsOff){
+        const now = performance.now();
+        mapResets = mapResets.filter(x => now - x < 60000); mapResets.push(now);
+        if(mapResets.length >= 2){ distrustTimestamps(); return; }   // a map that keeps moving is no map
+      }
+      ctxMap = m; ctxMapMiss = 0; ctxMapN = 1;
+    }
     // the first 50 readings are averaged (settled within seconds), then a slow average follows drift
     else if(Math.abs(m - ctxMap) <= 80){ ctxMapMiss = 0; ctxMap += (m - ctxMap) * Math.max(0.02, 1 / ++ctxMapN); }
   }
+}
+function distrustTimestamps(): void {
+  tsOff = true; tsBad = 0; mapResets = [];
+  ctxMap = null; ctxMapMiss = 0; ctxMapN = 0;
+  player.jump();
+  if(engineMode === 'worklet') toWorklet({t: 'jump'});
 }
 function heardAt(e: AudioEvent): number | null {
   if(!ctx || typeof e.playbackTime !== 'number') return null;
@@ -156,7 +185,7 @@ function clockTick(): void {
 }
 function audibleDelay(heard: number | null): number {
   if(heard === null) return latMs === null ? 0 : latMs;
-  const ms = clamp(heard - performance.now(), 0, 800);
+  const ms = clamp(heard - performance.now(), 0, 3000);
   latMs = latMs === null ? ms : latMs + (ms - latMs) * 0.05;   // for the display and the stats only
   return latMs;
 }
@@ -286,6 +315,7 @@ function openAudio(): void {
   try{ ctx = new AC({latencyHint: OUT_MODE, sampleRate: RATE}); }
   catch{ ctx = new AC({latencyHint: OUT_MODE}); }
   lastPbt = null; underruns = []; outUnderruns = 0; player.limGain = 1; ctxMap = null; ctxMapMiss = 0; ctxMapN = 0; playClock = null;
+  tsOff = false; tsBad = 0; mapResets = [];
   engineMode = 'script'; wstats = null;
   const c = ctx;
   ctx.onstatechange = () => {
@@ -562,7 +592,7 @@ function sendStats(): void {
         ahead: bufferAhead(), lat: latMs === null ? null : Math.round(latMs), glitches,
         state: lastLabel, code: lastCode, swap: channelCount() === 2 ? swapLR : null,
         diag: {sr: ctx ? ctx.sampleRate : 0, buf: outBufferFrames(), under: outUnderruns, fx: fxLevel(), ver: PAGE_VER,
-              ceil: ceilPct, mode: OUT_MODE, eng: engineMode}});
+              ceil: ceilPct, mode: OUT_MODE, eng: engineMode, ...clockDiag, clk: tsOff ? 'fallback' : 'timestamp'}});
 }
 
 // ---- shared configuration pushed by the server ----
@@ -1025,7 +1055,7 @@ export function wakeLockSupported(): boolean { return 'wakeLock' in navigator; }
 export const debug = {
   RATE, ROLES, PAIRS, isPair,
   get ctx(){ return ctx; }, get node(){ return node; }, get voices(){ return player.voices; }, get trims(){ return trims; },
-  get engine(){ return engineMode; }, get wnode(){ return wnode; }, get wstats(){ return wstats; }, get wstatsAt(){ return wstatsAt; },
+  get engine(){ return engineMode; }, get clock(){ return {...clockDiag, off: tsOff}; }, get wnode(){ return wnode; }, get wstats(){ return wstats; }, get wstatsAt(){ return wstatsAt; },
   get delayMs(){ return delayMs; }, get glitches(){ return glitches; }, get hpfNode(){ return hpfNode; },
   get silentEl(){ return silentEl; }, get bassRedirect(){ return bassRedirect; }, get autoBuf(){ return autoBuf; },
   get session(){ return session; }, get swapLR(){ return swapLR; }, get packets(){ return packets; },
