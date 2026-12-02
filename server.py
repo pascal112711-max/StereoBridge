@@ -173,6 +173,8 @@ SAVE_DELAY_S = 0.8              # settings are written at most this often (slide
 
 DELAY_MIN, DELAY_MAX = 220, 1200       # shared playback buffer, ms (same for every device)
 TRIM_LIMIT = 300                       # per-channel compensation, +/- ms
+METRO_BPM = 60                         # metronome: default tempo
+METRO_MIN, METRO_MAX = 30, 240         # metronome: tempo range (beats per minute)
 GAIN_MAX = 1.5
 VALID_ROLES = ("FL", "FR", "FRONT", "FC", "LFE", "SL", "SR", "REAR", "CONTROL")
 PAIRS = {"FRONT": ("FL", "FR"), "REAR": ("SL", "SR")}     # one device playing two channels as a stereo pair
@@ -446,6 +448,13 @@ class StereoBridge:
             # so the shared buffer (= the delay of every device) only ever grew from one start to the next.
             s.delay_ms = s.delay_base
         self.calibrating = False
+        # Metronome: the same beat at the same frame on every channel, for fine-tuning the offsets by ear.
+        # Set on the event loop, read by the capture thread (plain attribute reads).
+        self.metro_on = False
+        self.metro_bpm = METRO_BPM
+        self.metro_anchor: int | None = None     # frame of beat 0; None: start at the next block
+        self.metro_click = sr.metronome_click()
+        self.metro_thump = sr.metronome_thump()
         self.join = join_qr(join_urls or [])
         self.started_at = time.monotonic()
         self._save_handle: asyncio.TimerHandle | None = None
@@ -483,6 +492,45 @@ class StereoBridge:
                 mixed = True
         return mixed
 
+    def metronome_beats(self, first_frame: int, n: int) -> None:
+        """Queue the metronome beats that start in frames [first_frame, first_frame + n).
+
+        Every channel gets its beat at the same frame of the stream, so each device plays it at the shared
+        buffer plus its own offset: when the offsets are right, all the speakers tick as one.  A muted channel
+        stays silent (to compare two channels, mute the others) and the beat follows the volume sliders.
+        Paused during a microphone calibration, which must hear only its own clicks."""
+        if not self.metro_on or self.calibrating:
+            self.metro_anchor = None
+            return
+        # Read once: the event loop may restart the beat (anchor -> None) or change the tempo meanwhile.
+        anchor, bpm = self.metro_anchor, self.metro_bpm
+        if anchor is None:
+            anchor = self.metro_anchor = first_frame
+        period = RATE * 60.0 / bpm
+        k = max(0, math.ceil((first_frame - anchor) / period))
+        gains = self.gain_vec
+        while (beat := anchor + round(k * period)) < first_frame + n:
+            if beat >= first_frame:
+                for col, ch in enumerate(ALL_ROLES):
+                    g = float(gains[col])
+                    if g > 0.0:
+                        sound = self.metro_thump if ch == "LFE" else self.metro_click
+                        self.add_injection(col, beat, sound * min(g, 1.5))
+            k += 1
+
+    def set_metronome(self, obj: dict) -> None:
+        """Control panel: {"type": "metronome", "on": bool, "bpm": number} (either field may be left out)."""
+        bpm = obj.get("bpm")
+        if isinstance(bpm, (int, float)) and not isinstance(bpm, bool) and math.isfinite(bpm):
+            bpm = int(round(max(METRO_MIN, min(METRO_MAX, bpm))))
+            if bpm != self.metro_bpm:
+                self.metro_bpm = bpm
+                self.metro_anchor = None             # restart the beat on the new tempo
+        on = obj.get("on")
+        if isinstance(on, bool) and on != self.metro_on:
+            self.metro_anchor = None
+            self.metro_on = on
+
     def push_samples(self, frames: np.ndarray, first_ms: float, gap: bool = False) -> None:
         """frames: (n, source_channels) float audio straight from Windows (or the demo generator).
 
@@ -508,7 +556,8 @@ class StereoBridge:
         self.limiter.process(four)                           # turn loud peaks down instead of clipping
         self.declicker.process(four, gap)                    # smooth pause/resume/drop boundaries
         first_frame = self.frame_cursor
-        mixed = self.mix_injections(four, first_frame)       # tests + calibration clicks
+        self.metronome_beats(first_frame, n)
+        mixed = self.mix_injections(four, first_frame)       # tests, calibration clicks, metronome
         # The limiter has just measured every channel: measure again only if the block changed after it.
         peak = np.abs(four).max(axis=0) if (gap or mixed) else self.limiter.peak
         if float(peak.max()) > sr.SOFT_KNEE:
@@ -936,6 +985,7 @@ class StereoBridge:
                 "levels": {ch: round(float(lv[i]), 3) for i, ch in enumerate(ALL_ROLES)},
                 "limit": {ch: round(float(red[i]), 1) for i, ch in enumerate(ALL_ROLES)},
                 "devices": devices, "calibration": dict(self.cal), "demo": self.demo, "av": self.av_sync(),
+                "metronome": {"on": self.metro_on, "bpm": self.metro_bpm},
                 "auto": {"raises": self.auto_raises, "lowers": self.auto_lowers, "note": self.auto_note,
                          "note_en": self.auto_note_en}}
 
@@ -1122,12 +1172,17 @@ class StereoBridge:
                     await self.handle_reset()
                 elif kind == "calibrate" and peer.is_control:
                     self.start_calibration()
+                elif kind == "metronome" and peer.is_control:
+                    self.set_metronome(obj)
+                    await self.broadcast(self.controllers, self.state_payload())
                 elif kind == "device" and peer.is_control:
                     await self.handle_device(obj)
         finally:
             if peer is not None:
                 self.clients.discard(peer)
                 self.controllers.discard(peer)
+                if peer.is_control and not self.controllers:
+                    self.metro_on = False            # nobody left who could switch the metronome off
                 self.refresh_optional_roles()
                 if peer.sending:
                     peer.sending.cancel()

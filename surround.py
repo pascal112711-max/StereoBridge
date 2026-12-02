@@ -596,6 +596,28 @@ def tone(freq: float, seconds: float, amp: float = 0.25, rate: int = RATE) -> np
     return sig.astype(np.float32)
 
 
+def metronome_click(rate: int = RATE, amp: float = 0.45) -> np.ndarray:
+    """Metronome tick: 1.8 kHz + 3.6 kHz, 1 ms attack, 12 ms decay.  The sharp onset is what the ear lines
+    up across speakers; 1.8 kHz sits where phone speakers are loud."""
+    n = int(0.05 * rate)
+    t = np.arange(n) / rate
+    env = np.exp(-t / 0.012)
+    attack = int(0.001 * rate)
+    env[:attack] *= np.linspace(0.0, 1.0, attack)
+    sig = (np.sin(2 * np.pi * 1800 * t) + 0.4 * np.sin(2 * np.pi * 3600 * t)) / 1.4
+    return (amp * sig * env).astype(np.float32)
+
+
+def metronome_thump(rate: int = RATE, amp: float = 0.6) -> np.ndarray:
+    """The subwoofer's metronome beat: a short 80 Hz thump (a tick at 1.8 kHz would not get through)."""
+    n = int(0.15 * rate)
+    t = np.arange(n) / rate
+    env = np.exp(-t / 0.04)
+    attack = int(0.002 * rate)
+    env[:attack] *= np.linspace(0.0, 1.0, attack)
+    return (amp * np.sin(2 * np.pi * 80 * t) * env).astype(np.float32)
+
+
 def calibration_click(rate: int = RATE, amp: float = 0.6) -> np.ndarray:
     """40 ms Hann-windowed chirp 1.5 -> 6 kHz: sharp correlation peak, audible on phone speakers."""
     dur = 0.040

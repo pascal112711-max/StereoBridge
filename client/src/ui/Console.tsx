@@ -1,5 +1,6 @@
 // The control console: the room, the six channel strips, master volume, sync and tests, and the QR code
 // that lets a phone join.  Shown in a browser tab that chose "Control panel" and in the Windows client.
+import { useRef } from 'react';
 import { srv, useTr } from '../i18n';
 import { fmtTrim, hasLfe, send, sendSet, setDelay } from '../engine/engine';
 import { OPTIONAL, ROLES, isPair, PAIRS, roleLabel, roleName, type Channel } from '../engine/roles';
@@ -150,7 +151,35 @@ function SyncCard() {
       <p id="calMsg" className="status-line" role="status" aria-live="polite">{calMsg}</p>
       <p className="hint">{tr('自动校准：把电脑放在听音位置，程序会让每个声道依次发出“滴”声，用电脑麦克风测出各设备的实际延迟差并自动补偿。测试声顺序为 前左 → 前右 → 后右 → 后左（连接了前中 / 低音炮时也包括它们，低音炮的测试音是 80 Hz 低音）。',
                               'Auto calibrate: put the PC at the listening position. Each channel beeps in turn, the PC microphone measures how late each device really is and compensates. The order is front left → front right → rear right → rear left (plus centre / subwoofer when connected; the subwoofer test is an 80 Hz bass tone).')}</p>
+      <div className="sep" />
+      <Metronome />
     </div>
+  );
+}
+
+/** Every channel ticks at the same moment: a speaker that sounds early or late is heard at once, and its
+ *  offset slider is nudged until all the ticks merge into one. */
+function Metronome() {
+  const tr = useTr();
+  const m = useApp(s => s.ctl && s.ctl.metronome);
+  const on = !!(m && m.on);
+  const bpm = m && typeof m.bpm === 'number' ? m.bpm : 60;
+  const [bpmShown, bpmLive] = useLive(bpm);
+  const picked = useRef(bpm);
+  return (
+    <>
+      <label className="sw-row">
+        <span className="sw-text">{tr('节拍器（所有声道同时）', 'Metronome (all channels at once)')}
+          <span className="sw-state">{tr('校准后用耳朵微调各声道的补偿', 'Fine-tune each channel\'s offset by ear after calibrating')}</span></span>
+        <Switch id="ctlMetro" checked={on} remote onChange={(v) => send({type: 'metronome', on: v})} />
+      </label>
+      <div className="row"><label htmlFor="ctlBpm">{tr('速度', 'Tempo')}</label><output id="ctlBpmValue" htmlFor="ctlBpm">{bpmShown + ' BPM'}</output></div>
+      <Range id="ctlBpm" min={30} max={240} step={5} value={bpm} ariaLabel={tr('节拍器速度', 'Metronome tempo')}
+             onInput={(v) => { bpmLive(v); picked.current = v; }}
+             onCommit={() => send({type: 'metronome', bpm: picked.current})} />
+      <p className="hint">{tr('所有声道在同一时刻发出“嗒”声。站在听音位置听：哪个音箱的“嗒”比别的晚，就把它的“补偿”往左调（减小）；比别的早，就往右调（加大），直到所有声音合成干脆的一声。把其他声道静音，可以只对比两个声道。节拍器的音量跟随总音量和各声道音量；自动校准时它会暂停。',
+                              'Every channel ticks at the same moment. Listen from your seat: if a speaker\'s tick comes later than the others, move its Offset to the left (smaller); if earlier, to the right (larger), until all of them merge into one crisp tick. Mute the other channels to compare just two. The ticks follow the master and channel volumes, and pause during Auto calibrate.')}</p>
+    </>
   );
 }
 
