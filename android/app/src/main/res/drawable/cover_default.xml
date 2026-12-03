@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The built-in cover for the notification / lock screen / island: the page's blue-violet-pink glow and the speaker. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="512dp"
+    android:height="512dp"
+    android:viewportWidth="512"
+    android:viewportHeight="512">
+    <path android:pathData="M0,0h512v512h-512z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:endX="512"
+                android:endY="512"
+                android:startX="0"
+                android:startY="0"
+                android:type="linear">
+                <item android:color="#FF140E3A" android:offset="0" />
+                <item android:color="#FF4A0E5E" android:offset="0.6" />
+                <item android:color="#FFFF2E9A" android:offset="1" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M150,214h42l58,-48v180l-58,-48h-42z" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M290,212a62,62 0,0 1,0 88"
+        android:strokeWidth="18"
+        android:strokeColor="#FF3DA5FF"
+        android:strokeLineCap="round" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M326,176a112,112 0,0 1,0 160"
+        android:strokeWidth="18"
+        android:strokeColor="#FFFFE14D"
+        android:strokeLineCap="round" />
+</vector>

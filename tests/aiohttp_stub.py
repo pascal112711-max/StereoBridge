@@ -98,6 +98,12 @@ class Response:
         self.body, self.content_type, self.headers = body, content_type, headers or {}
 
 
+def json_response(data, headers=None, **_ignored):
+    r = Response(body=json.dumps(data).encode(), content_type="application/json", headers=headers)
+    r.data = data
+    return r
+
+
 class HTTPNotFound(Exception):
     pass
 
@@ -115,6 +121,7 @@ def install() -> bool:
     web.WebSocketResponse = WebSocketResponse
     web.Request = type("Request", (), {})
     web.Response = Response
+    web.json_response = json_response
     web.HTTPNotFound = HTTPNotFound
     web.FileResponse = FileResponse
     web.Application = _Anything

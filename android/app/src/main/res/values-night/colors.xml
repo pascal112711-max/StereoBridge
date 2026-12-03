@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="bg">#000000</color>
+    <color name="label">#F5F5F7</color>
+    <color name="label2">#AEAEB2</color>
+    <color name="label3">#8E8E93</color>
+    <color name="tint">#0A84FF</color>
+</resources>

@@ -647,14 +647,31 @@ class StereoBridge:
             self.tasks.append(asyncio.create_task(self.load_lyrics(t)))
         await self.broadcast_nowplaying()
 
+    async def nowplaying_info(self, request: web.Request) -> web.Response:
+        """GET /nowplaying, read-only, for the speaker apps (their notification and lock screen show the song):
+        {"available", "playing", "title", "artist", "album", "app", "art": the cover's tag or null}.
+        Without the WinRT packages: {"available": false, "error": why}."""
+        w = self.watcher
+        if not w.available:
+            body = {"available": False, "error": w.reason}
+        else:
+            t = self.track
+            body = {"available": True, "playing": bool(t and t.playing), "title": t.title if t else "",
+                    "artist": t.artist if t else "", "album": t.album if t else "", "app": t.app if t else "",
+                    "art": (t.art_key or None) if t and t.art else None}
+        return web.json_response(body, headers={"Cache-Control": "no-store"})
+
     async def nowplaying_art(self, request: web.Request) -> web.Response:
         t = self.track
         if t is None or not t.art:
             raise web.HTTPNotFound()
-        # The URL carries the image's hash, so it can be cached.  CORS: the desktop client's page (another origin)
-        # reads the cover's pixels for the background colour.
+        # The page asks with the image's hash (?k=), so that answer can be cached; the apps ask the bare address,
+        # whose answer changes with the song, so it must not be.  CORS: the desktop client's page (another
+        # origin) reads the cover's pixels for the background colour.
+        keyed = request is not None and request.query.get("k") == t.art_key
         return web.Response(body=t.art, content_type=t.art_type or "image/jpeg",
-                            headers={"Cache-Control": "max-age=3600", "Access-Control-Allow-Origin": "*"})
+                            headers={"Cache-Control": "max-age=3600" if keyed else "no-store",
+                                     "ETag": f'"{t.art_key}"', "Access-Control-Allow-Origin": "*"})
 
     def push_samples(self, frames: np.ndarray, first_ms: float, gap: bool = False) -> None:
         """frames: (n, source_channels) float audio straight from Windows (or the demo generator).
@@ -1526,6 +1543,7 @@ class StereoBridge:
         if (WEB_DIR / "assets").is_dir():
             app.router.add_static("/assets", WEB_DIR / "assets")
         app.router.add_get("/health", self.health)
+        app.router.add_get("/nowplaying", self.nowplaying_info)
         app.router.add_get("/nowplaying/art", self.nowplaying_art)
         app.router.add_get("/ws", self.handle_ws)
         app.on_startup.append(self.startup)

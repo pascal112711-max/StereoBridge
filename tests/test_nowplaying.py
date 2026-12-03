@@ -209,3 +209,30 @@ def test_cover_art_is_served_and_missing_art_is_404():
         assert resp.headers["Access-Control-Allow-Origin"] == "*"     # the desktop client reads its pixels
         assert b.nowplaying_payload()["track"]["art"] == "/nowplaying/art?k=abc"
     run(go())
+
+
+class _Req:
+    def __init__(self, **query):
+        self.query = query
+
+
+def test_the_apps_read_the_song_and_the_cover_at_their_own_addresses():
+    async def go():
+        b = make()
+        info = (await b.nowplaying_info(None)).data
+        assert info == {"available": True, "playing": False, "title": "", "artist": "", "album": "", "app": "",
+                        "art": None}
+        b.track = npx.Track(app="Music.exe", title="Song A", artist="Singer", album="Album", playing=True,
+                            art=b"\xff\xd8a", art_type="image/jpeg", art_key="t1")
+        resp = await b.nowplaying_info(None)
+        assert resp.data == {"available": True, "playing": True, "title": "Song A", "artist": "Singer",
+                             "album": "Album", "app": "Music.exe", "art": "t1"}
+        assert resp.headers["Cache-Control"] == "no-store"
+        # the apps ask the bare address, whose cover changes with the song: never cached; the page's keyed one is
+        bare = await b.nowplaying_art(_Req())
+        assert bare.body == b"\xff\xd8a" and bare.headers["Cache-Control"] == "no-store" and bare.headers["ETag"] == '"t1"'
+        assert (await b.nowplaying_art(_Req(k="t1"))).headers["Cache-Control"] == "max-age=3600"
+        assert (await b.nowplaying_art(_Req(k="old"))).headers["Cache-Control"] == "no-store"
+        b.watcher.available, b.watcher.reason = False, "winrt: missing"
+        assert (await b.nowplaying_info(None)).data == {"available": False, "error": "winrt: missing"}
+    run(go())

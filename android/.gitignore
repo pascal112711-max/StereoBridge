@@ -1,0 +1,12 @@
+# Gradle and Android Studio output (build-android.ps1 builds outside this folder anyway, see app/build.gradle)
+.gradle/
+build/
+app/build/
+local.properties
+.idea/
+*.iml
+captures/
+.externalNativeBuild/
+.cxx/
+*.apk
+*.aab

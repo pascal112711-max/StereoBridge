@@ -1,0 +1,17 @@
+// StereoBridge for Android: the speaker side of StereoBridge as an app.  See README.md, "Android app".
+pluginManagement {
+    repositories {
+        google()
+        mavenCentral()
+        gradlePluginPortal()
+    }
+}
+dependencyResolutionManagement {
+    repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+    repositories {
+        google()
+        mavenCentral()
+    }
+}
+rootProject.name = 'StereoBridge-Android'
+include ':app'

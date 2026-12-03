@@ -153,6 +153,35 @@ pnpm --dir client desktop:build                # 生成 client\src-tauri\target\
 
 客户端按以下顺序寻找音频服务：环境变量 `STEREOBRIDGE_SERVER`（`StereoBridge.exe` 或 `server.py` 的路径）→ 与客户端同目录的 `StereoBridge.exe` 或 `stereobridge-server.exe`（安装包里带的就是后者）→ 所在源码目录里的 `server.py`（用 `.venv`、`py -3` 或 `STEREOBRIDGE_PYTHON` 指定的解释器运行）。如果 8765 端口上已经有一个 StereoBridge 服务在运行，就直接连接它。
 
+### 方式四：安卓 App（手机 / 平板这一端）
+
+手机和平板也可以不用浏览器：`android/` 里是一个安卓 App（StereoBridge 音箱）。它和浏览器打开的是**同一个设备页面**——App 里装的是一个 WebView，直接加载电脑上 `http://<电脑IP>:8765/` 的页面，所以选角色、播放、高级设置里的「喇叭最大音量」「小喇叭保护」、动画档位、输出缓冲自动加大、限幅等功能和网页完全一致，电脑端更新后 App 不用重新安装，协议也没有任何改动。App 额外做的事：
+
+- **找到电脑**：打开时先连上次的电脑；连不上就依次试 Windows 热点地址 `192.168.137.1:8765`、当前网络的网关，再扫描本机所在的 `/24` 网段（只访问 `/health`）。也可以「扫二维码」（扫电脑上显示的二维码）或手动输入地址；输入 `https://…` 会自动改成 `http://`。用系统相机扫电脑二维码时，也可以选择用这个 App 打开。
+- **锁屏 / 切到后台继续播放**：开始播放后启动「媒体播放」类型的前台服务（通知栏和锁屏上有播放控制和「停止」），播放期间持有 CPU 唤醒锁和 Wi-Fi 锁（关闭 Wi-Fi 省电），页面进程保持高优先级，App 不会在后台暂停页面。第一次播放时会建议关闭本 App 的电池优化；华为 / 荣耀、小米、OPPO、vivo 等手机还需在系统的「应用启动管理 / 耗电管理」里允许 StereoBridge 后台活动。
+- **只用 http**：App 允许明文 http（`usesCleartextTraffic` + `network_security_config`），不使用 https。连接电脑热点时，如果安卓认为这个热点「无法访问互联网」，App 会把自己的流量固定走这个 Wi-Fi，避免被系统改走移动数据。
+- 返回键：播放时退到后台继续播放；没在播放时回到连接页（可以换电脑，或重新连接来刷新页面）。
+- **歌名和封面**：通知栏、锁屏和小米的灵动岛会显示电脑上正在放的歌名、歌手和专辑封面（网易云、QQ 音乐、Apple Music、Spotify、浏览器等，凡是 Windows 音量浮窗里能看到歌名的播放器都行）。没有封面时显示你在连接页「选择图片」里选的图片，没选过就显示 StereoBridge 默认封面。歌名来自电脑端新增的只读地址 `/nowplaying`、`/nowplaying/art`（音频协议不变，浏览器页面不使用它），需要 `requirements.txt` 里新增的 `winrt-*` 包；没装这些包，或电脑上运行的是旧版 StereoBridge 时，App 照常播放，只是显示角色名。
+
+要求 Android 7.0 以上（不支持只能运行鸿蒙原生应用的 HarmonyOS NEXT）。App 暂未在 Releases 提供，需要自己构建 debug APK：
+
+```powershell
+.\android\setup-android-tools.ps1     # 只需一次：下载 Android SDK（约 270 MB，来自 dl.google.com），会先请你接受 SDK 许可协议
+.\android\build-android.ps1           # 生成 release\StereoBridge-Android-v<版本>-debug.apk
+```
+
+构建需要：
+
+| 工具 | 说明 | 安装 |
+|---|---|---|
+| JDK 17–25 | 运行 Gradle 和安卓构建工具 | `winget install EclipseAdoptium.Temurin.21.JDK`（已装 Temurin 25 也可以）；脚本会自动在常见位置找，也可设 `JAVA_HOME` |
+| Android SDK | 平台 android-36、build-tools 36.1.0、platform-tools | 运行 `setup-android-tools.ps1`，装到 `%LOCALAPPDATA%\Android\Sdk`（和 Android Studio 同一位置）；已装 Android Studio 的话也可以直接用它的 SDK |
+| Gradle 9.9.3 | 构建系统 | 不用手动装：`android\gradlew.bat` 第一次构建时自动下载（约 140 MB），连同 Android Gradle 插件等依赖缓存在 `%USERPROFILE%\.gradle` |
+
+不需要 Node、pnpm 或 Android Studio。构建产物放在 `%LOCALAPPDATA%\StereoBridge\android-build`，不写进仓库（避免 OneDrive 同步大量文件）；仓库路径含中文时，脚本会临时用 `subst` 映射一个盘符来构建。也可以用 Android Studio 直接打开 `android/` 文件夹。
+
+安装：把 APK 传到手机（数据线、QQ / 微信文件传输等），在手机上打开并允许「安装未知来源应用」。debug APK 用的是本机自动生成的调试签名，换一台电脑构建的 APK 不能直接覆盖安装，需要先卸载旧的。
+
 ### 让 Windows 输出多声道
 
 后置声道只来自 Windows 真正的多声道输出。运行 `--probe` 查看默认播放设备的声道数；如果只有 2 声道，在「声音设置 → 配置扬声器」中选择 4.0 / 5.1 / 7.1，或使用支持多声道的虚拟声卡，并把播放器的输出也设为多声道。详见 [使用手册](README-中文.md) 第一节。
@@ -174,9 +203,11 @@ Windows 默认播放设备 ──WASAPI 回环──▶ 声道路由 (4/6/8 → 
 ```
 server.py           音频捕获、HTTP/WebSocket 服务、自动缓冲、校准、命令行
 surround.py         声道路由、分包、时钟映射、限幅/消咔哒、校准算法（纯 NumPy，可单测）
+nowplaying.py       电脑上正在播放的歌（读 Windows 媒体控件）、同步歌词（LRCLIB）和节拍检测：设备上的歌词水波纹，以及安卓 App 读的 /nowplaying
 qr.py               纯 Python 二维码编码（扫码加入，无额外依赖）
 client/             前端源码（React + TypeScript + Vite）：设备页面、控制面板、房间布局；client/src-tauri 是 Windows 桌面客户端
 web/                前端的构建产物（由 client/ 生成并随仓库提交，server.py 直接发给浏览器，运行时不需要 Node）
+android/            安卓 App（设备端）：WebView 加载电脑上的设备页面，加前台服务保持后台播放；见方式四
 tests/              单元测试与 Playwright 浏览器端到端测试
 docs/redesign/      PRFAQ、PRD、设计方案、后端迭代与移动端方案
 build-release.ps1   构建 Windows 发布包
