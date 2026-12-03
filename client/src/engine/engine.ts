@@ -10,7 +10,8 @@ import { tr, srv, onLang } from '../i18n';
 import { BUFFER_SIZE, IS_IOS, IS_MOBILE, OUT_MODE, deviceKind, deviceName } from '../platform';
 import { CAPACITY, PAIRS, RATE, ROLES, channelsFor, isPair, isRear, isRole, pairOf, roleLabel, roleName, roleShort,
          type Channel, type Role } from './roles';
-import { appStore, patch, type CtlState, type FxLevel, type FxPref, type JoinItem, type Source, type Status } from './store';
+import { appStore, patch, type CtlState, type FxLevel, type FxPref, type JoinItem, type NowPlaying, type Source,
+         type Status } from './store';
 
 const PAGE_VER = APP_VERSION;
 
@@ -515,6 +516,8 @@ function openSocket(): void {
     else if(m.type === 'state') onState(m as unknown as CtlState);
     else if(m.type === 'device') onDeviceMsg(m);
     else if(m.type === 'join') setJoin(m.join);       // the PC's address changed (hotspot turned on...)
+    else if(m.type === 'nowplaying') onNowPlaying(m as unknown as NowPlaying);
+    else if(m.type === 'beat' && typeof m.ms === 'number') for(const cb of beatListeners) cb({ms: m.ms, s: Number(m.s) || 0.5});
   };
   ws.onclose = () => { if(socket === ws && running) scheduleRetry(); };
 }
@@ -1061,6 +1064,27 @@ export function levelOf(role: string): number {
   return Math.min(1, Math.sqrt(Math.max(0, ...channelsFor(role).map(c => ctlLevel[c] || 0))));
 }
 export function wakeLockSupported(): boolean { return 'wakeLock' in navigator; }
+
+// ---- lyrics and light ----
+// The service stamps song positions and beats on its audio clock, the timeline of the audio packets.  This
+// device's speaker plays the packet stamped S at local time S - offset + (shared buffer + this channel's
+// offset), so the moment it is sounding right now is:
+export function heardServerMs(): number | null {
+  if(offsetMs === null) return null;
+  const own = session && session.role !== 'CONTROL' ? delayMs + myTrim() : delayMs;
+  return performance.now() + offsetMs - own;
+}
+function onNowPlaying(m: NowPlaying): void {
+  const t = m.track;
+  // The cover is served by the service: in the desktop client the page itself comes from elsewhere.
+  if(t && t.art && serverAddr && t.art.startsWith('/')) t.art = `http://${serverAddr}${t.art}`;
+  patch({np: {...m, recvAt: performance.now()}});
+}
+export interface Beat { ms: number; s: number }
+const beatListeners = new Set<(b: Beat) => void>();
+export function onBeat(cb: (b: Beat) => void): () => void { beatListeners.add(cb); return () => { beatListeners.delete(cb); }; }
+/** Control panel: lyrics and light settings for every device. */
+export function sendFx(p: Record<string, unknown>): void { send(Object.assign({type: 'fx'}, p)); }
 
 // Internals for the end-to-end test (tests/e2e_browser.py) and for diagnosing a device from its console:
 // `__sb.engine.voices`, `__sb.engine.ctx`, ...  Read-only except where the test has to reach in.

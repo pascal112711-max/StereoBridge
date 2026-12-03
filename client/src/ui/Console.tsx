@@ -8,6 +8,7 @@ import { useApp, type CtlState, type DeviceInfo } from '../engine/store';
 import { RoomCard } from '../room/RoomCard';
 import { Icon, Range, Switch, useLive } from './controls';
 import { ConnectButton, SourceBanner, Tips, cls } from './shared';
+import { NowPlayingCard } from './LyricsStage';
 
 type Tr = (zh: string, en: string) => string;
 const ms = (v: number | null | undefined): string => v == null ? '—' : Math.round(v) + ' ms';
@@ -241,6 +242,7 @@ export function Console() {
         <div className="console-side">
           <JoinCard />
           <div className="console-pair"><MasterCard /><SyncCard /></div>
+          <NowPlayingCard />
         </div>
       </div>
     </section>

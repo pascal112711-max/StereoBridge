@@ -1,0 +1,12 @@
+plugins {
+    id 'com.android.application' version '9.5.3' apply false
+}
+
+// The repository usually lives in a OneDrive folder: build-android.ps1 sets SB_ANDROID_BUILD_DIR so that
+// Gradle's output (hundreds of MB that change on every build) is written outside it.
+def outside = System.getenv('SB_ANDROID_BUILD_DIR')
+if (outside) {
+    allprojects { p ->
+        p.layout.buildDirectory = new File(outside, p == p.rootProject ? 'root' : p.name)
+    }
+}

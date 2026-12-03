@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The page's own colours (client/src/styles/app.css), so the app and the page look like one thing. -->
+<resources>
+    <color name="bg">#F5F5F7</color>
+    <color name="label">#1D1D1F</color>
+    <color name="label2">#6E6E73</color>
+    <color name="label3">#86868B</color>
+    <color name="tint">#0071E3</color>
+    <color name="icon_bg">#0B0824</color>
+</resources>

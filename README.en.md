@@ -153,6 +153,35 @@ pnpm --dir client desktop:build                # client\src-tauri\target\release
 
 The client looks for the audio service in this order: the `STEREOBRIDGE_SERVER` environment variable (path of a `StereoBridge.exe` or a `server.py`) → `StereoBridge.exe` or `stereobridge-server.exe` next to the client (the installer ships the latter) → `server.py` in the source checkout it lives in (run with `.venv`, `py -3`, or the interpreter named by `STEREOBRIDGE_PYTHON`). If a StereoBridge service already answers on port 8765, it simply connects to that one.
 
+### Option 4: the Android app (phone / tablet side)
+
+Phones and tablets can also do without a browser: `android/` holds an Android app (StereoBridge Speaker). It shows **the same device page** a browser does - the app is a WebView that loads `http://<PC IP>:8765/` from the PC - so roles, playback, the Advanced settings ("Speaker maximum", speaker protection), effect levels, the automatic output buffer, the limiter and everything else behave exactly as in the browser, the app needs no update when the PC side is updated, and the protocol is unchanged. What the app adds:
+
+- **Finding the PC**: it reconnects to the last PC; failing that it tries the Windows hotspot address `192.168.137.1:8765`, the network's gateway, then every address of this device's `/24` network (asking only `/health`). You can also scan the QR code shown on the PC or type the address; `https://…` is turned into `http://`. Scanning the PC's QR code with the system camera can open it in the app too.
+- **Playing with the screen locked or another app in front**: once playing it runs a "media playback" foreground service (player controls and Stop in the notification and on the lock screen), holds a CPU wake lock and Wi-Fi locks (no Wi-Fi power saving) while playing, keeps the page's process at high priority, and never pauses the page in the background. The first time it plays it offers to turn off battery optimisation for the app; Huawei / Honor, Xiaomi, OPPO, vivo and similar phones also need StereoBridge allowed to run in the background under "App launch" / "Battery" in the system settings.
+- **http only**: cleartext http is allowed (`usesCleartextTraffic` + `network_security_config`); https is not used. On the PC's hotspot, if Android decides it has "no internet", the app keeps its own traffic on that Wi-Fi instead of letting the system send it over mobile data.
+- Back: while playing, goes to the background and keeps playing; otherwise returns to the connect screen (to switch PCs, or reconnect to reload the page).
+- **Song title and cover**: the notification, the lock screen and Xiaomi's island show the title, artist and album cover of what the PC is playing (NetEase Cloud Music, QQ Music, Apple Music, Spotify, browsers: any player whose title shows in the Windows volume flyout). Without a cover it shows the picture chosen under "Choose a picture" on the connect screen, or the StereoBridge default cover. The title comes from new read-only addresses on the PC, `/nowplaying` and `/nowplaying/art` (the audio protocol is unchanged and the browser page does not use them), which need the `winrt-*` packages added to `requirements.txt`; without them, or with an older StereoBridge on the PC, the app plays as before and shows its role instead.
+
+Needs Android 7.0 or later (not HarmonyOS NEXT, which runs native HarmonyOS apps only). The app is not on Releases yet; build the debug APK yourself:
+
+```powershell
+.\android\setup-android-tools.ps1     # once: downloads the Android SDK (about 270 MB, from dl.google.com) after asking you to accept its terms
+.\android\build-android.ps1           # writes release\StereoBridge-Android-v<version>-debug.apk
+```
+
+What the build needs:
+
+| Tool | What for | How to get it |
+|---|---|---|
+| JDK 17-25 | runs Gradle and the Android build tools | `winget install EclipseAdoptium.Temurin.21.JDK` (Temurin 25 works too); the scripts look in the usual folders, or set `JAVA_HOME` |
+| Android SDK | platform android-36, build-tools 36.1.0, platform-tools | run `setup-android-tools.ps1`; it installs into `%LOCALAPPDATA%\Android\Sdk` (where Android Studio keeps it), so an existing Android Studio SDK works as well |
+| Gradle 9.9.3 | the build system | nothing to install: `android\gradlew.bat` downloads it on the first build (about 140 MB) and caches it with the Android Gradle plugin in `%USERPROFILE%\.gradle` |
+
+Node, pnpm and Android Studio are not needed. Build output goes to `%LOCALAPPDATA%\StereoBridge\android-build`, not into the repository (so OneDrive does not sync it); when the repository path contains non-ASCII characters the script builds through a temporary drive letter (`subst`). You can also open the `android/` folder in Android Studio.
+
+Installing: copy the APK to the phone (cable, a file-transfer app, ...), open it there and allow installing apps from unknown sources. A debug APK is signed with a debug key generated on the building PC, so an APK built on another PC cannot update it in place: uninstall the old one first.
+
 ### Getting multi-channel audio out of Windows
 
 Run `--probe` to see how many channels the default playback device has. With only 2, configure it as Quadraphonic / 5.1 / 7.1 in *Sound settings → Configure speakers*, or use a multi-channel virtual sound card, and set the player's output to multi-channel too.
@@ -174,9 +203,11 @@ Windows default output ──WASAPI loopback──▶ channel routing (4/6/8 →
 ```
 server.py           audio capture, HTTP/WebSocket server, adaptive buffer, calibration, CLI
 surround.py         routing, packets, clock mapping, limiter/de-click, subwoofer low-pass, calibration maths (pure NumPy)
+nowplaying.py       what the PC plays (Windows media controls), its synced lyrics (LRCLIB) and the beats: the devices' lyrics on water, and /nowplaying for the Android app
 qr.py               pure-Python QR encoder (scan to join, no extra dependency)
 client/             front-end source (React + TypeScript + Vite): device page, control panel, room view, English/Chinese; client/src-tauri is the Windows desktop client
 web/                the built front end (generated from client/ and committed; server.py sends it to browsers, no Node needed to run)
+android/            the Android app (speaker side): a WebView on the PC's device page plus a foreground service for background playback; see option 4
 tests/              unit tests and Playwright browser end-to-end tests
 docs/redesign/      PRFAQ, PRD, design, backend iteration notes (Chinese)
 build-release.ps1   builds the Windows release package

@@ -4,6 +4,7 @@ import { flushSync } from 'react-dom';
 import './styles/fonts.css';
 import './styles/app.css';
 import './room/room.css';
+import './styles/lyrics.css';
 import { App } from './App';
 import { APP_VERSION } from './version';
 import { IS_DESKTOP_APP } from './platform';
