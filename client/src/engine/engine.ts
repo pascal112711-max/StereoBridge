@@ -979,11 +979,20 @@ function applyFx(): void {
   patch({fxPref, fxNow: lv});
 }
 export function setFxPref(p: FxPref): void { fxPref = p; prefs.set('fx', fxPref); applyFx(); }
+// A burst of drawing the page does on purpose says nothing about how it runs at rest: the room's camera
+// draws the whole scene again on every frame of a flight (room/camera.ts).  A probe that overlaps one does
+// not count - or a few flights on a slower PC step the page down to "off", which stops every animation and
+// the camera itself until the page is reloaded.
+let fxBursts = 0, fxBursting = false;
+/** A burst of heavy drawing begins (true) or is over (false). */
+export function fxBurst(on: boolean): void { fxBursting = on; if(on) fxBursts++; }
 // Frame-rate probe: about 2 s of animation frames; a slow page steps down one level (never back up on its own).
 function fxProbe(): void {
-  if(fxPref !== 'auto' || document.hidden || fxLevel() === 'off') return;
+  if(fxPref !== 'auto' || document.hidden || fxLevel() === 'off' || fxBursting) return;
   let n = 0, slow = 0, t0 = 0, last = 0;
+  const bursts = fxBursts;
   const tick = (t: number): void => {
+    if(fxBursts !== bursts) return;
     if(!t0){ t0 = last = t; requestAnimationFrame(tick); return; }
     const dt = t - last; last = t; n++;
     if(dt > 34) slow++;
@@ -1060,5 +1069,6 @@ export const debug = {
   get latMs(){ return latMs; }, get offsetMs(){ return offsetMs; }, get bestRtt(){ return bestRtt; }, get outUnderruns(){ return outUnderruns; },
   get limGain(){ return limGain; }, set limGain(v: number){ limGain = v; },
   get processAudio(){ return audioHandler; }, set processAudio(f: (e: AudioEvent) => void){ audioHandler = f; },
-  speakerCeil, testCeiling, protectOutput, fxLevel,
+  speakerCeil, testCeiling, protectOutput, fxLevel, fxProbe,
+  get fxAuto(){ return fxAuto; }, set fxAuto(v: FxLevel){ fxAuto = v; applyFx(); },
 };

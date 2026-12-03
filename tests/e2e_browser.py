@@ -803,6 +803,32 @@ async def scenario_room(browser):
     seen = await ctl.ev(view)
     check("Esc 返回全景：面板收起，镜头回到原位",
           home and seen == {"focus": False, "zoom": False, "card": False, "pop": False, "screen": False}, f"{home} {seen}")
+
+    # A PC on which every frame of a flight takes 60 ms while the page at rest runs normally: the page's
+    # frame-rate probe must not take the flight for a slow page (it used to step down to "off": no animation
+    # at all and a camera that only cuts, until the page is reloaded).
+    await ctl.ev("""()=>{ const raf = window.requestAnimationFrame, stage = $('stage'); let seen = 0;
+      window.__raf = raf;
+      window.requestAnimationFrame = (f) => raf.call(window, (t) => {
+        if(t !== seen && stage.classList.contains('flying')){ seen = t; const end = performance.now() + 60; while(performance.now() < end); }
+        f(t); });
+      __sb.engine.fxAuto = 'full'; __sb.engine.fxProbe(); }""")
+    await ctl.page.click(".slot[data-role=FL]")
+    await asyncio.sleep(2.6)
+    tier = await ctl.ev("()=>__sb.engine.fxAuto")
+    await ctl.page.keyboard.press("ArrowRight")
+    flew = await ctl.ev("()=>$('stage').classList.contains('flying')")
+    check("镜头飞行很慢的电脑上：页面不会因此自动降低动画档位，镜头照常飞行", tier == "full" and flew, f"tier={tier} flew={flew}")
+    await ctl.ev("()=>{ window.requestAnimationFrame = window.__raf; }")
+    # Windows reports "reduce motion" whenever its animation effects are off: the page's own tiers decide, not that
+    await ctl.page.emulate_media(reduced_motion="reduce")
+    await asyncio.sleep(2.4)
+    await ctl.page.keyboard.press("ArrowRight")
+    flew = await ctl.ev("()=>$('stage').classList.contains('flying')")
+    check("系统关闭了动画效果（减少动态效果）时，镜头照常飞行", flew)
+    await ctl.page.emulate_media(reduced_motion="no-preference")
+    await ctl.page.keyboard.press("Escape")
+    await wait_for(lambda: ctl.ev("()=>!document.querySelector('#stage .iso-world').hasAttribute('transform')"), 6)
     if SHOTS:
         await ctl.page.screenshot(path=str(SHOTS / "control_room.png"), full_page=True)
         await front.page.screenshot(path=str(SHOTS / "front_pair.png"), full_page=True)

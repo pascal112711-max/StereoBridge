@@ -13,9 +13,10 @@
 // panel (channel, swap, locate, test) is shown on the screen itself: it is an ordinary element, laid over
 // the screen with the matrix that maps its rectangle onto the screen's parallelogram, on every frame.
 //
-// All of it follows the effect tiers (engine.ts): fx-off and "reduce motion" cut instead of flying, fx-lite
-// flies faster and without the parallax and the looping decoration.  Narrow stages (phones) have no camera:
-// the scene is small there and the tags are a list below it.
+// All of it follows the effect tiers (engine.ts): fx-off cuts instead of flying, fx-lite flies faster and
+// without the parallax and the looping decoration.  The tiers alone decide, not the system's "reduce motion":
+// Windows reports that whenever its animation effects are turned off (see app.css).  Narrow stages (phones)
+// have no camera: the scene is small there and the tags are a list below it.
 import { tr } from '../i18n';
 import { roleCode, roleLabel } from '../engine/roles';
 import { ISO_HOME, ISO_SPOTS, isoLeads, isoPose, isoProj, type Box3, type IsoStage, type Proj, type Screen, type View } from './iso';
@@ -45,6 +46,7 @@ interface Hooks {
   step(dir: 1 | -1): void;           // the next / previous position was asked for
   home(): void;                      // the whole room was asked for
   relayout(): void;                  // the stage changed size while a position is in view
+  busy(on: boolean): void;           // a flight begins / is over: heavy drawing on purpose, not a slow page
 }
 interface Flight { from: Shot; to: Shot; dur: number; t0: number; moving: boolean; via: number; dip: number; last: number; n: number; late: number }
 
@@ -52,7 +54,6 @@ const SVGNS = 'http://www.w3.org/2000/svg';
 const HOME: Shot = {...ISO_HOME, k: 1, x: 600, y: 462};
 /** The order the camera steps through the positions: once round the room, clockwise from the front left. */
 export const TOUR = ['FL', 'FRONT', 'FC', 'FR', 'LFE', 'SR', 'REAR', 'SL'];
-const REDUCED = window.matchMedia('(prefers-reduced-motion: reduce)');
 // How long a flight takes, ms: from the whole room to a position, back, and between two positions (near .. far).
 const PACE = {there: 2100, back: 1800, across: [1250, 2000]};
 // Where the camera likes to stand: nearly in front of the speaker and low.  When furniture or another speaker
@@ -80,8 +81,7 @@ const FX =
 
 function motion(): 'full' | 'lite' | 'off' {
   const c = document.documentElement.classList;
-  if(c.contains('fx-off') || REDUCED.matches) return 'off';
-  return c.contains('fx-lite') ? 'lite' : 'full';
+  return c.contains('fx-off') ? 'off' : c.contains('fx-lite') ? 'lite' : 'full';
 }
 const clamp = (v: number, lo = 0, hi = 1): number => Math.min(hi, Math.max(lo, v));
 // From rest to rest with no jolt at either end (speed and acceleration both start and finish at zero).
@@ -234,6 +234,7 @@ export function mountCamera(st: IsoStage, hooks: Hooks): RoomCamera {
   /** Stand still on a shot. */
   function land(s: Shot): void {
     flight = null;
+    hooks.busy(false);
     stage.classList.remove('flying');
     render(s);
     if(s === HOME) isoLeads(st);
@@ -257,6 +258,7 @@ export function mountCamera(st: IsoStage, hooks: Hooks): RoomCamera {
     const across = !moving && !homing && !there;
     flight = {from, to, dur, t0: 0, moving, via: across ? Math.min(wide * .9, from.k, to.k) : 0, dip: there && !moving ? .07 : 0, last: 0, n: 0, late: 0};
     stage.classList.add('flying');           // the costly glows wait until it has arrived (room.css)
+    hooks.busy(true);                        // ... and the page's frame-rate probe does not take the flight for a slow page
     raf = requestAnimationFrame(tick);
     return dur;
   }
@@ -455,6 +457,7 @@ export function mountCamera(st: IsoStage, hooks: Hooks): RoomCamera {
       if(raf) cancelAnimationFrame(raf);
       if(seen) cancelAnimationFrame(seen);
       if(ro) ro.disconnect();
+      if(flight) hooks.busy(false);
       flight = null;
       release();
       stage.removeEventListener('pointerover', onOver);

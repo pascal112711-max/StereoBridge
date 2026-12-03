@@ -40,7 +40,7 @@ import qr
 import surround as sr
 from surround import ALL_INDEX, ALL_ROLES, ROLE_INDEX, ROLES
 
-APP_VERSION = "4.3.0"           # keep in sync with APP_VERSION in web/index.html
+APP_VERSION = "4.4.1"           # keep in sync with APP_VERSION in web/index.html
 RATE = sr.RATE
 CHUNK = 960                     # 20 ms at 48 kHz
 FROZEN = bool(getattr(sys, "frozen", False))              # running as the packaged StereoBridge.exe

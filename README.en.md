@@ -4,57 +4,54 @@
 
 **Turn the phones and tablets you already own into a real multi-channel surround system for your Windows PC.**
 
-[中文](README.md) · **English** · [Download v4.3.0](../../releases/latest) · [Get started](#get-started-with-v430) · [Design docs](docs/redesign)
+[中文](README.md) · **English** · [Download v4.4.1](../../releases/latest) · [Get started](#get-started-with-v441) · [Design docs](docs/redesign)
 
 <img src="docs/images/v4.3-demo.gif" alt="StereoBridge v4.3.0 desktop client: dragging the master volume, then scrolling through the room view and the six channel cards" width="100%">
 
 *Over Wi-Fi, in the browser, no app to install.*
 
-![Version](https://img.shields.io/badge/version-v4.3.0-3b82f6)
+![Version](https://img.shields.io/badge/version-v4.4.1-3b82f6)
 [![License: MIT](https://img.shields.io/badge/license-MIT-orange.svg)](LICENSE)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%20%2F%2011-2b2f36)
 ![Python](https://img.shields.io/badge/python-3.11%20%7C%203.12%20%7C%203.13-2b2f36)
 ![Clients](https://img.shields.io/badge/clients-iPhone%20%C2%B7%20Android%20%C2%B7%20iPad%20%C2%B7%20tablets-2b2f36)
 
-[What's new](#whats-new-in-v430) · [What it does](#what-it-does) · [Features](#features) · [Quick start](#quick-start) · [Earlier versions](#earlier-versions)
+[What's new](#whats-new-in-v440) · [What it does](#what-it-does) · [Features](#features) · [Quick start](#quick-start) · [Earlier versions](#earlier-versions)
 
 </div>
 
-## What's new in v4.3.0
+## What's new in v4.4.0
 
-**This is the latest version.** The interface was rebuilt from scratch, the PC gets a desktop client that simply opens, audio leaves on a steadier beat and the service uses less CPU. Nothing changes on phones and tablets: scan, pick a position, start playing. The introductions of earlier versions are kept further down under [Earlier versions](#earlier-versions).
+**The latest version is v4.4.1**: everything in v4.4.0, plus one fix (the camera disappeared after a few uses on slower PCs, and did not fly when Windows has its animation effects turned off). The control panel's room view gets a camera: tap any position and it flies round the room to a close-up, with a device's settings on its own screen. Devices stay in step more steadily, the faint constant ticking is gone, and joining no longer needs a pairing code. The introductions of earlier versions are kept further down under [Earlier versions](#earlier-versions).
 
 | | |
 |---|---|
-| **Windows desktop client** | Open it from the Start menu and you are in the control panel: it starts the audio service by itself, no console window. The installer carries the audio service, so the PC does not need Python |
-| **Adding a device** | *Add a device* at the top right shows the QR code; the phone camera opens the player page, no pairing code needed |
-| **New interface** | The whole page was rewritten: a cleaner layout, a light / dark appearance that follows the system with a switch in the top bar; a two-column console (room view + controls) on wide screens, status and the main actions pinned to the bottom on phones |
-| **The room view stays** | The isometric living room is exactly as before: devices appear at their positions, drag one to change its channel, tap it to swap left/right, locate or test it |
-| **Steadier timing** | The PC paces its 20 ms packets and clock-sync replies with a high-resolution clock: the median deviation of the packet spacing went from 4.4 ms to 0.5 ms |
-| **Lighter on the PC** | Packets are built only for connected devices and the per-block pipeline was trimmed: the capture thread uses 29 % less CPU with three devices playing, 58 % less when idle |
-| **Fully offline** | The fonts ship with the page; it no longer asks any external font or image host for anything, so a LAN without internet shows everything |
+| **Camera** | Tap any position in the room view and the camera flies round the room to it: it turns, comes down from the bird's-eye view to just above eye level and closes in. `←` `→` step to the next position, `Esc` returns to the whole room |
+| **Controls on the device's screen** | Where a device stands the camera goes on until its screen fills the frame: channel, swap left/right, locate and test are shown on the screen of the model, ready to use |
+| **Device models in real proportions** | Phone, tablet and laptop were remodelled: a phone about 9 : 16, a tablet 4 : 3 on its side, a laptop with a 16 : 10 lid |
+| **No pairing code** | Scan, pick a position, play; a phone left on a Bluetooth speaker, with no convenient screen, can join too |
+| **No more ticking** | The PC takes Windows' sound into an elastic buffer, and devices close small timing errors by playing up to 0.2 % faster or slower instead of stepping: the ticks from both are gone |
+| **Steadier sync** | The delay between devices no longer grows; clock errors from a phone's Wi-Fi power saving are filtered out; a shared buffer that was raised automatically comes back down sooner |
+| **A/V sync hint** | The control panel states how far to advance the player's audio, with the number of key presses in VLC, so picture and sound line up in films |
 
-> The performance figures were measured on the development PC with a real loopback capture of the system sound (Python 3.12); other machines will differ.
-
-<p align="center"><img src="docs/images/v4.3-add-device.png" alt="v4.3.0 desktop client: the Add a device sheet over the control panel, with the QR code, the pairing code and the LAN addresses" width="100%"></p>
-<p align="center">Desktop client: <em>Add a device</em>, scan with the phone, done</p>
+> The camera exists on a wide control panel only (the PC's browser or the desktop client); on phones nothing changes.
 
 <table>
 <tr>
-<td width="50%"><img src="docs/images/v4.3-room.png" alt="v4.3.0 control panel: the isometric room view; on the right the master volume, shared buffer, adaptive buffer and auto calibration"></td>
-<td width="50%"><img src="docs/images/v4.3-channels.png" alt="v4.3.0 control panel: volume, offset, mute and test for each of the six channels; a notice says the PC is only playing stereo"></td>
+<td width="50%"><img src="docs/images/v4.4-room.png" alt="v4.4.0 control panel, the room view: a phone, a tablet and a laptop in their real proportions at their positions"></td>
+<td width="50%"><img src="docs/images/v4.4-camera.png" alt="v4.4.0 control panel: the camera close to the tablet in the room, with the tablet's controls shown on the screen of its model"></td>
 </tr>
 <tr>
-<td align="center">The room view, with master volume, buffer and auto calibration</td>
-<td align="center">Volume, offset, mute and test per channel; plain stereo from the PC is reported as such</td>
+<td align="center">The room view: device models in real proportions</td>
+<td align="center">Tap a position: the camera flies to the device, and its settings are on its screen</td>
 </tr>
 </table>
 
 <p align="center">The screenshots show the Chinese interface; <strong>EN</strong> in the top bar switches to English.</p>
 
-### Get started with v4.3.0
+### Get started with v4.4.1
 
-1. Download **`StereoBridge-v4.3.0-windows-x64.zip`** from [Releases](../../releases/latest), unzip it and double-click `Start.cmd` (English console) or `启动.cmd` (Chinese console). On the first run Windows Firewall asks: allow **Private networks** only.
+1. Download **`StereoBridge-v4.4.1-windows-x64.zip`** from [Releases](../../releases/latest), unzip it and double-click `Start.cmd` (English console) or `启动.cmd` (Chinese console). On the first run Windows Firewall asks: allow **Private networks** only.
 2. Scan the QR code in the window with the phone's or tablet's camera, tap where the device stands on the room map and tap **Start playing**.
 3. Open the address shown in the window in the PC's browser and choose **Control panel**: drag devices to change their channels, set volumes and offsets, or run auto calibration.
 
@@ -213,7 +210,25 @@ pnpm --dir client build      # type-check and regenerate web/; build after chang
 
 ## Earlier versions
 
-The latest version is **v4.3.0**, introduced at the top under [What's new](#whats-new-in-v430). The introductions of earlier versions are kept here; the full notes of every release are in [`docs/release-notes/`](docs/release-notes).
+The latest version is **v4.4.1**, introduced at the top under [What's new](#whats-new-in-v440). The introductions of earlier versions are kept here; the full notes of every release are in [`docs/release-notes/`](docs/release-notes).
+
+### v4.3.0 · new interface and the Windows desktop client
+
+The whole page rewritten in React + TypeScript: a light / dark appearance that follows the system, a two-column console (room view + controls) on wide screens, status and the main actions pinned to the bottom on phones, fonts shipped with the page (fully offline); the Windows desktop client (opens straight into the control panel, starts the audio service by itself, *Add a device* to scan and join); on the PC, 20 ms packets and clock-sync replies paced by a high-resolution clock (median deviation of the packet spacing from 4.4 ms to 0.5 ms), packets built only for connected devices and less CPU in the capture thread (measured on the development PC). [Full notes](docs/release-notes/v4.3.0.md)
+
+<p align="center"><img src="docs/images/v4.3-add-device.png" alt="v4.3.0 desktop client: the Add a device sheet over the control panel, with the QR code, the pairing code and the LAN addresses" width="100%"></p>
+<p align="center">The desktop client of v4.3.0: <em>Add a device</em>, scan with the phone, done</p>
+
+<table>
+<tr>
+<td width="50%"><img src="docs/images/v4.3-room.png" alt="v4.3.0 control panel: the isometric room view; on the right the master volume, shared buffer, adaptive buffer and auto calibration"></td>
+<td width="50%"><img src="docs/images/v4.3-channels.png" alt="v4.3.0 control panel: volume, offset, mute and test for each of the six channels; a notice says the PC is only playing stereo"></td>
+</tr>
+<tr>
+<td align="center">The room view, with master volume, buffer and auto calibration</td>
+<td align="center">Volume, offset, mute and test per channel; plain stereo from the PC is reported as such</td>
+</tr>
+</table>
 
 ### v4.2.0 · room view, front stereo, no distortion
 

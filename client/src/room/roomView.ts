@@ -9,7 +9,7 @@
 // device's panel is then shown on the screen of its model; an empty position's card docks beside the scene.
 import { onLang, tr } from '../i18n';
 import { ASSIGNABLE, channelsFor, isPair, roleCode, roleDesc, roleLabel } from '../engine/roles';
-import { levelOf, send, toast } from '../engine/engine';
+import { fxBurst, levelOf, send, toast } from '../engine/engine';
 import type { CtlState, DeviceInfo } from '../engine/store';
 import { TOUR, mountCamera, type Anchor } from './camera';
 import { SLOTS, isoLeads, isoMark, isoMount, isoSetModel, type IsoStage } from './iso';
@@ -95,6 +95,7 @@ export function mountRoom(root: HTMLElement): RoomView {
     step,
     home: closePop,
     relayout: () => { if(at !== null) renderPop(true, true); },
+    busy: fxBurst,
   });
   roomStage.scene.addEventListener('click', (e) => {
     if(suppressClick) return;

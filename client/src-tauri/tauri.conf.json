@@ -2,7 +2,7 @@
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "StereoBridge",
   "mainBinaryName": "StereoBridge-Desktop",
-  "version": "4.3.0",
+  "version": "4.4.1",
   "identifier": "app.stereobridge.desktop",
   "build": {
     "beforeDevCommand": "pnpm dev",

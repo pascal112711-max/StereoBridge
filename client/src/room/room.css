@@ -284,8 +284,8 @@
 /* =====================================================================================
    The camera (camera.ts): tap a position on a wide stage and the camera flies round the room to it.
    The flight itself is the room drawn from other directions (iso.ts); the rules here are what goes with
-   it.  Every animation below ends in the plain rule it belongs to, so with animations off (fx-off, reduce
-   motion) everything simply is in place.
+   it.  Every animation below ends in the plain rule it belongs to, so with animations off (fx-off)
+   everything simply is in place.
    ===================================================================================== */
 .room{--cam-ms:700ms}
 .stage.narrow .cam-fx,.stage.narrow .cam-hud{display:none}
