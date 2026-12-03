@@ -1653,8 +1653,10 @@ class StereoBridge:
         if not self.demo:
             self.local.start()
             self.players.start()
-        self.tasks += [asyncio.create_task(self.auto_buffer_loop()), asyncio.create_task(self.state_loop()),
-                       asyncio.create_task(self.nowplaying_loop())]
+        self.tasks += [asyncio.create_task(self.auto_buffer_loop()), asyncio.create_task(self.state_loop())]
+        if not self.demo:
+            # Demo tones are not the song this PC plays: its lyrics would only cover the test pages.
+            self.tasks.append(asyncio.create_task(self.nowplaying_loop()))
         if self.join_source is not None:
             self.tasks.append(asyncio.create_task(self.join_loop()))
 
