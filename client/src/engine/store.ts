@@ -18,6 +18,7 @@ export interface DeviceInfo {
 export interface CtlSettings {
   delay_ms?: number; auto_buffer?: boolean; bass_redirect?: boolean; master?: number; master_mute?: boolean;
   gain: Record<string, number>; mute: Record<string, boolean>; trim: Record<string, number>;
+  vlc_password_set?: boolean;
 }
 export interface CtlState {
   type: 'state';
@@ -26,11 +27,13 @@ export interface CtlState {
   devices?: DeviceInfo[];
   calibration?: {status?: string; message?: string; message_en?: string; detail?: {offsets_ms?: Record<string, number>}};
   demo?: boolean;
-  auto?: {raises?: number; lowers?: number; note?: string; note_en?: string};
+  auto?: {raises?: number; note?: string; note_en?: string};
   /** A/V sync: how much later than the PC's picture the devices sound (= how far a player must advance its audio). */
   av?: {ms?: number; buffer?: number; trim?: number; capture?: number; measured?: number | null; calibrated?: boolean};
   /** The PC itself playing the centre channel on one of its sound cards (never the captured one). */
   local?: LocalCentre;
+  /** VLC / mpv kept advanced by the A/V figure: ok | auth | off for each. */
+  players?: {on?: boolean; applied_ms?: number | null; vlc?: string; mpv?: string};
 }
 export interface LocalCentre {
   available?: boolean; on?: boolean; device?: string | null; choice?: string; capture?: string | null;

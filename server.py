@@ -37,6 +37,7 @@ import numpy as np
 from aiohttp import WSMsgType, web
 
 import local_out
+import player_sync
 import qr
 import surround as sr
 from surround import ALL_INDEX, ALL_ROLES, ROLE_INDEX, ROLES
@@ -163,21 +164,14 @@ QUEUE_PACKETS = 50
 # fewer wake-ups on the phone).  The web page already accepts any whole number of frames per packet.
 MAX_COALESCE = 10
 
-# Automatic buffer: raise after repeated underruns, and glide back down towards the value the user chose
-# once every device has played without a glitch for STABLE_S seconds.  Each 50 ms step takes the devices
-# ~25 s to glide through (0.2 % speed), so LOWER_GAP_S is just above that.  (It used to take 60 s + 45 s per
-# step: after a few raises the buffer - and the latency - practically never came back down.)
+# Automatic buffer: raised after repeated underruns (+BUFFER_STEP_MS) or straight to what the slowest device's
+# output latency needs - and never lowered automatically.  Every change of the buffer changes how far a media
+# player must advance its audio (A/V sync); lowering it in steps, to save a little latency, kept moving that
+# figure (and the devices against each other).  The latency is answered by advancing the player's audio
+# instead (player_sync.py); a smaller buffer can still be chosen by hand.
 LATENCY_MARGIN_MS = 120        # on top of a device's own output latency: network jitter, the PC's packet pacing
 STUCK_S = 10                   # a device that has not played for this long does not steer the shared buffer
-STABLE_S = 30.0
-LOWER_STEP_MS = 50
-LOWER_GAP_S = 30.0
-# A buffer level at which devices had dropouts is not tried again at once: after a raise the buffer stays at
-# least at the raised level for FLOOR_HOLD_S, doubled on every further raise (up to FLOOR_HOLD_MAX_S).  Without
-# this it glided down to the level that had just failed, failed again and jumped back up - every half minute
-# - and the delay of every device kept changing.  A delay set by hand starts afresh.
-FLOOR_HOLD_S = 600.0
-FLOOR_HOLD_MAX_S = 3600.0
+BUFFER_STEP_MS = 50
 SAVE_DELAY_S = 0.8              # settings are written at most this often (slider drags send ~12 msg/s)
 
 DELAY_MIN, DELAY_MAX = 220, 1200       # shared playback buffer, ms (same for every device)
@@ -225,7 +219,7 @@ class Settings:
     def __init__(self, path: Path | None = None):
         self.path = path
         self.delay_ms = 450
-        self.delay_base = 450          # the buffer the user chose; automatic raises glide back to it
+        self.delay_base = 450          # the buffer the user chose; every start begins from it
         self.auto_buffer = True
         self.gain = {r: 1.0 for r in ALL_ROLES}
         self.mute = {r: False for r in ALL_ROLES}
@@ -235,6 +229,10 @@ class Settings:
         self.bass_redirect = True      # subwoofer also plays the main channels' bass below 120 Hz
         self.local_fc = False          # the PC itself plays the centre channel on one of its sound cards
         self.local_fc_device = ""      # ... on this one ("" = a real sound card that is not being captured)
+        self.player_sync = True        # keep VLC's / mpv's audio advanced by the A/V figure (player_sync.py)
+        self.vlc_port = player_sync.VLC_PORT
+        self.vlc_password = ""         # VLC's web interface password (never sent to the control panels)
+        self.mpv_pipe = player_sync.MPV_PIPE
         # Measured by the microphone calibration: how much later than their nominal moment (shared buffer +
         # channel offset) the devices really sound, on average.  None until a calibration has run.  Only the
         # server sets it (see run_calibration); it is not a setting the panel can send.
@@ -247,7 +245,9 @@ class Settings:
                 "auto_buffer": self.auto_buffer,
                 "gain": dict(self.gain), "mute": dict(self.mute), "trim": dict(self.trim),
                 "master": self.master, "master_mute": self.master_mute, "bass_redirect": self.bass_redirect,
-                "av_extra_ms": self.av_extra_ms, "local_fc": self.local_fc, "local_fc_device": self.local_fc_device}
+                "av_extra_ms": self.av_extra_ms, "local_fc": self.local_fc, "local_fc_device": self.local_fc_device,
+                "player_sync": self.player_sync, "vlc_port": self.vlc_port, "vlc_password": self.vlc_password,
+                "mpv_pipe": self.mpv_pipe}
 
     def load(self) -> None:
         if not self.path or not self.path.exists():
@@ -327,6 +327,22 @@ class Settings:
         if isinstance(dev, str) and len(dev) <= 200 and dev != self.local_fc_device:
             self.local_fc_device = dev
             changed.add("local")
+        ps = obj.get("player_sync")
+        if isinstance(ps, bool) and ps != self.player_sync:
+            self.player_sync = ps
+            changed.add("players")
+        port = _num(obj.get("vlc_port"), 1, 65535)
+        if port is not None and int(port) != self.vlc_port:
+            self.vlc_port = int(port)
+            changed.add("players")
+        pw = obj.get("vlc_password")
+        if isinstance(pw, str) and len(pw) <= 200 and pw != self.vlc_password:
+            self.vlc_password = pw
+            changed.add("players")
+        pipe = obj.get("mpv_pipe")
+        if isinstance(pipe, str) and 0 < len(pipe) <= 200 and pipe.startswith(player_sync.MPV_PIPE[:9]) and pipe != self.mpv_pipe:
+            self.mpv_pipe = pipe
+            changed.add("players")
         trims = obj.get("trim")
         if isinstance(trims, dict):
             for ch, v in trims.items():
@@ -447,14 +463,8 @@ class StereoBridge:
         self.declicker = sr.Declicker(len(ALL_ROLES))
         self.glitch_events: deque[tuple[float, int]] = deque()
         self.last_raise = 0.0
-        self.last_lower = 0.0
-        self.floor_ms = 0                          # lowest buffer that is known to be needed (see FLOOR_HOLD_S)
-        self.floor_until = 0.0
-        self.floor_hold = FLOOR_HOLD_S
-        self.lowered_since_raise = False
         self.last_glitch_at = 0.0
         self.auto_raises = 0
-        self.auto_lowers = 0
         self.auto_note = ""
         self.auto_note_en = ""
         self.cal: dict = {"status": "idle", "message": "", "message_en": "", "detail": None}
@@ -477,6 +487,8 @@ class StereoBridge:
         self.capture_name: str | None = None       # the device being captured (never played on: echo)
         self.local = local_out.LocalCenter(self.local_frame, lambda: self.capture_name, self.local_changed)
         self.local.configure(self.settings.local_fc, self.settings.local_fc_device)
+        self.av_ms: float | None = None            # the A/V figure, refreshed on the event loop for the player thread
+        self.players = player_sync.PlayerSync(lambda: self.av_ms, self.player_config)
 
     # ------------------------------------------------------------------ audio pipeline (capture thread)
     def refresh_gain_vec(self) -> None:
@@ -974,7 +986,9 @@ class StereoBridge:
                             "state": "", "code": "playing" if lc.playing else "buffering", "kind": "desktop",
                             "swap": None, "diag": {"eng": "local", "gaps": lc.core.gaps}, "age": 0})
         red = self.limiter.reduction_db
-        return {"type": "state", "source": self.source.to_dict(), "settings": self.settings.to_dict(),
+        shown = self.settings.to_dict()
+        shown["vlc_password_set"] = bool(shown.pop("vlc_password"))     # control pages never see the password
+        return {"type": "state", "source": self.source.to_dict(), "settings": shown,
                 "levels": {ch: round(float(lv[i]), 3) for i, ch in enumerate(ALL_ROLES)},
                 "limit": {ch: round(float(red[i]), 1) for i, ch in enumerate(ALL_ROLES)},
                 "devices": devices, "calibration": dict(self.cal), "demo": self.demo, "av": self.av_sync(),
@@ -982,7 +996,9 @@ class StereoBridge:
                           "choice": self.settings.local_fc_device, "capture": self.capture_name,
                           "outputs": [n for n in lc.outputs if n != self.capture_name],
                           "error": lc.error, "error_en": lc.error_en},
-                "auto": {"raises": self.auto_raises, "lowers": self.auto_lowers, "note": self.auto_note,
+                "players": {"on": self.settings.player_sync, "applied_ms": self.players.applied_ms,
+                            **self.players.status},
+                "auto": {"raises": self.auto_raises, "note": self.auto_note,
                          "note_en": self.auto_note_en}}
 
     # ------------------------------------------------------------------ websocket
@@ -1108,13 +1124,9 @@ class StereoBridge:
         if not lats:
             return 0
         need = max(lats) + self.capture_lag_ms + LATENCY_MARGIN_MS
-        return min(DELAY_MAX, int(math.ceil(need / LOWER_STEP_MS) * LOWER_STEP_MS))
+        return min(DELAY_MAX, int(math.ceil(need / BUFFER_STEP_MS) * BUFFER_STEP_MS))
 
     async def handle_set(self, obj: dict) -> None:
-        if obj.get("delay", obj.get("delay_ms")) is not None:
-            # a delay chosen by hand: the automatic buffer starts afresh from it
-            self.floor_ms, self.floor_until, self.floor_hold = 0, 0.0, FLOOR_HOLD_S
-            self.lowered_since_raise = False
         changed = self.settings.apply(obj)
         if not changed:
             return
@@ -1122,6 +1134,8 @@ class StereoBridge:
         self.refresh_gain_vec()
         if "local" in changed:
             self.local.configure(self.settings.local_fc, self.settings.local_fc_device)
+        if "players" in changed:
+            self.players.wake.set()
         if changed & {"delay", "trim", "bass"}:
             await self.broadcast_config()
 
@@ -1234,10 +1248,9 @@ class StereoBridge:
         """Adapt the shared buffer to the network. Returns True if it changed.
 
         The buffer is global (all devices share it), because every device must keep the same
-        delay for the channels to stay in sync.  Repeated underruns raise it quickly (+50 ms).
-        Once every device has played STABLE_S seconds without a glitch it glides back down in
-        50 ms steps, never below the value the user chose; devices drift to the lower delay at an
-        inaudible 0.2 % rate instead of jumping (config "glide").
+        delay for the channels to stay in sync.  Repeated underruns raise it quickly (+50 ms); a device
+        whose output latency is longer goes straight to what it needs.  It is never lowered here: a steady
+        buffer is a steady A/V advance for the media player (see the module notes at BUFFER_STEP_MS).
         """
         now = time.monotonic() if now is None else now
         while self.glitch_events and now - self.glitch_events[0][0] > 5.0:
@@ -1258,14 +1271,8 @@ class StereoBridge:
             print(f"[AUTO] {T(self.auto_note, self.auto_note_en)}", flush=True)
             return True
         if (s.auto_buffer and recent >= 3 and now - self.last_raise > 8.0 and s.delay_ms < DELAY_MAX):
-            s.delay_ms = min(DELAY_MAX, s.delay_ms + 50)
+            s.delay_ms = min(DELAY_MAX, s.delay_ms + BUFFER_STEP_MS)
             self.last_raise = now
-            # the level below did not hold: keep at least this one for a while - longer each time the buffer
-            # glided down and had to come back up (a see-saw), not for every step of one burst of dropouts
-            if self.lowered_since_raise:
-                self.floor_hold = min(FLOOR_HOLD_MAX_S, self.floor_hold * 2)
-            self.lowered_since_raise = False
-            self.floor_ms, self.floor_until = s.delay_ms, now + self.floor_hold
             self.auto_raises += 1
             self.auto_note = f"检测到卡顿，已自动把共享缓冲提高到 {s.delay_ms} ms"
             self.auto_note_en = f"Dropouts detected: the shared buffer was raised to {s.delay_ms} ms"
@@ -1274,28 +1281,17 @@ class StereoBridge:
             await self.broadcast_config()
             print(f"[AUTO] {T(self.auto_note, self.auto_note_en)}", flush=True)
             return True
-        lowest = max(s.delay_base, self.floor_ms if now < self.floor_until else 0, need)
-        if (s.auto_buffer and s.delay_ms > lowest and self.clients and not recent
-                and now - self.last_glitch_at > STABLE_S and now - self.last_raise > STABLE_S
-                and now - self.last_lower > LOWER_GAP_S):
-            s.delay_ms = max(lowest, s.delay_ms - LOWER_STEP_MS)
-            self.last_lower = now
-            self.lowered_since_raise = True
-            self.auto_lowers += 1
-            self.auto_note = (f"网络已稳定，共享缓冲正在平滑降回 {s.delay_ms} ms"
-                              f"（你设定的是 {s.delay_base} ms）")
-            self.auto_note_en = (f"The network is stable: the shared buffer is gliding back to {s.delay_ms} ms "
-                                 f"(you chose {s.delay_base} ms)")
-            self.schedule_save()
-            await self.broadcast_config(glide=True)
-            print(f"[AUTO] {T(self.auto_note, self.auto_note_en)}", flush=True)
-            return True
         return False
 
     async def auto_buffer_loop(self) -> None:
         while True:
             await asyncio.sleep(1.0)
             await self.auto_buffer_tick()
+            self.av_ms = self.av_sync()["ms"] if self.clients or self.local.active else None
+
+    def player_config(self) -> tuple[bool, int, str, str]:
+        s = self.settings
+        return s.player_sync, s.vlc_port, s.vlc_password, s.mpv_pipe
 
     async def state_loop(self) -> None:
         while True:
@@ -1418,7 +1414,7 @@ class StereoBridge:
                                   "renderer": self.renderer.describe(),
                                   "uptime_s": round(time.monotonic() - self.started_at),
                                   "delay_ms": self.settings.delay_ms, "av_sync_ms": self.av_sync()["ms"],
-                                  "auto": {"raises": self.auto_raises, "lowers": self.auto_lowers},
+                                  "auto": {"raises": self.auto_raises},
                                   "devices": [{"role": p.role, "state": p.state, "rtt": p.rtt,
                                                "latency": p.latency, "glitches": p.glitches}
                                               for p in sorted(self.clients, key=lambda p: p.ident)]})
@@ -1434,6 +1430,7 @@ class StereoBridge:
         self.capture_thread.start()
         if not self.demo:
             self.local.start()
+            self.players.start()
         self.tasks += [asyncio.create_task(self.auto_buffer_loop()), asyncio.create_task(self.state_loop())]
 
     async def cleanup(self, app: web.Application) -> None:
@@ -1447,6 +1444,7 @@ class StereoBridge:
         if self.capture_thread:
             await asyncio.to_thread(self.capture_thread.join, 1.5)
         await asyncio.to_thread(self.local.close)
+        await asyncio.to_thread(self.players.close)
 
     def make_app(self) -> web.Application:
         app = web.Application()

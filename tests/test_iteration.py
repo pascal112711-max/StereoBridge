@@ -230,40 +230,19 @@ def test_broadcast_encodes_json_once_and_keeps_utf8():
 
 
 # ----------------------------------------------------------------------------- automation: buffer
-def test_auto_buffer_glides_back_to_the_users_value_when_stable():
+def test_auto_buffer_is_never_lowered_automatically():
+    """A steady buffer is a steady A/V advance for the media player: once raised, the buffer stays (until a
+    restart or a value chosen by hand), however long everything plays cleanly."""
     async def go():
         b = make()
         dev, _ = await connect(b, "10.20.5.1", "FL")
         s = b.settings
         s.delay_ms, s.delay_base = 600, 450                      # after earlier automatic raises
         now = time.monotonic()
-        b.last_glitch_at = b.last_raise = now - srv.STABLE_S - 1
-        assert await b.auto_buffer_tick(now)
-        cfg = dev.msgs("config")[-1]
-        assert s.delay_ms == 550 and cfg["delay"] == 550 and cfg["glide"] is True and cfg["snap"] is False
-        assert "降回" in b.auto_note and b.auto_lowers == 1
-        assert not await b.auto_buffer_tick(now + 1)             # one step per LOWER_GAP_S
-        assert await b.auto_buffer_tick(now + srv.LOWER_GAP_S + 1)
-        assert await b.auto_buffer_tick(now + 2 * srv.LOWER_GAP_S + 2)
-        assert s.delay_ms == 450                                 # reached the user's value...
-        assert not await b.auto_buffer_tick(now + 4 * srv.LOWER_GAP_S)   # ...and never goes below it
-    run(go())
-
-
-def test_auto_buffer_does_not_lower_while_glitching_or_when_off():
-    async def go():
-        b = make()
-        dev, _ = await connect(b, "10.20.6.1", "FL")
-        s = b.settings
-        s.delay_ms, s.delay_base = 600, 450
-        now = time.monotonic()
-        b.last_raise = now - 999
-        b.last_glitch_at = now - 10                              # a glitch 10 s ago: not stable yet
-        assert not await b.auto_buffer_tick(now)
-        b.last_glitch_at = now - 999
-        s.auto_buffer = False
-        assert not await b.auto_buffer_tick(now)
-        assert s.delay_ms == 600
+        b.last_glitch_at = b.last_raise = now - 10000
+        for k in range(5):
+            assert not await b.auto_buffer_tick(now + 1000 * k)
+        assert s.delay_ms == 600 and not dev.msgs("config")[1:]
     run(go())
 
 

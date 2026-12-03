@@ -578,26 +578,6 @@ async def scenario_stereo(browser):
     still = await wait_for(lambda: _is(fl, "播放中"), 5)
     check("切换低音保护不中断播放", still, await fl.pill())
 
-    # automatic buffer reduction: devices drift to the lower delay instead of jumping
-    b.settings.delay_ms = 500
-    await b.broadcast_config(snap=True)
-    await asyncio.sleep(2.0)
-    b.settings.delay_base, b.settings.auto_buffer = 450, True
-    b.glitch_events.clear()
-    b.last_glitch_at = b.last_raise = b.last_lower = time.monotonic() - 1000
-    g0 = await fr.ev("()=>glitches")
-    lowered = await b.auto_buffer_tick()
-    b.settings.auto_buffer = False
-    glide = await fr.ev("()=>({delay: delayMs, glide: voices[0].glide})")
-    c1 = await fr.capture(1.0)
-    await asyncio.sleep(2.0)
-    c2 = await fr.capture(1.0)
-    shift = frame_offset_ms(c2) - frame_offset_ms(c1)
-    g1 = await fr.ev("()=>glitches")
-    check("网络稳定后共享缓冲自动回落，设备平滑过渡（不跳变、不卡顿）",
-          lowered and glide["delay"] == 450 and glide["glide"] and 1.5 < shift < 15 and g1 == g0,
-          f"lowered={lowered} {glide} shift={shift:.1f} ms glitches {g0}->{g1}")
-
     # a phone: iPhone user agent
     mob = Device(browser, b, "iPhone", "FC", "10.2.0.8", 390, 844, user_agent=IPHONE_UA)
     await mob.open()

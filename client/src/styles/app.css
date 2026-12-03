@@ -313,6 +313,10 @@ details.card summary:hover{background:var(--fill)}
 .ch .bass-hint{margin-top:4px;font-size:12px}
 .ch .local-out{display:block;width:100%;margin-top:6px;min-height:36px;padding:6px 8px;border-radius:10px;border:1px solid var(--hairline);background:var(--fill);color:var(--label);font:inherit;font-size:13px}
 .ch .bass-hint.bad{color:var(--red-text)}
+.ctl-shared .text-in{display:block;width:100%;margin-top:8px;min-height:36px;padding:6px 10px;border-radius:10px;border:1px solid var(--hairline);background:var(--fill);color:var(--label);font:inherit;font-size:13px}
+.ctl-shared .setup{margin-top:8px}
+.ctl-shared .setup summary{cursor:pointer}
+.ctl-shared .setup p{margin-top:6px}
 .ch-btns + .ch-stat,.ch-stat{margin-top:auto}
 .ch-btns{margin-bottom:12px}
 .ch-stat{padding-top:10px;border-top:.5px solid var(--hairline);font-size:11px;line-height:1.5;color:var(--label-3);font-variant-numeric:tabular-nums}

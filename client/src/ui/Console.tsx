@@ -136,6 +136,46 @@ function MasterCard() {
   );
 }
 
+/** VLC / mpv get their audio advanced by the A/V figure automatically (player_sync.py in the service). */
+function PlayersRow() {
+  const tr = useTr();
+  const p = useApp(s => s.ctl && s.ctl.players);
+  const set = useApp(s => !!(s.ctl && s.ctl.settings && s.ctl.settings.vlc_password_set));
+  if(!p) return null;
+  const word = (st: string | undefined, app: string): string => st === 'ok'
+    ? tr(`${app}：已自动提前 ${p.applied_ms ?? 0} ms`, `${app}: audio advanced by ${p.applied_ms ?? 0} ms`)
+    : st === 'auth' ? tr(`${app}：网页界面密码不对或没填`, `${app}: web interface password wrong or missing`)
+    : tr(`${app}：未检测到（没打开，或没开启控制接口）`, `${app}: not found (not running, or its control interface is off)`);
+  const savePw = (el: HTMLInputElement): void => {
+    if(el.value){ send({type: 'set', vlc_password: el.value}); el.value = ''; }
+  };
+  return (
+    <>
+      <label className="sw-row">
+        <span className="sw-text">{tr('自动设置播放器（VLC / mpv）', 'Set the player automatically (VLC / mpv)')}
+          <span className="sw-state">{tr('把播放器的音频提前量自动设成上面的值，缓冲变化或换片时自动跟上', 'Keeps the player\'s audio advanced by the value above, also after a buffer change or a new file')}</span></span>
+        <Switch dataK="players" checked={!!p.on} remote onChange={(v) => send({type: 'set', player_sync: v})} />
+      </label>
+      {p.on && (
+        <>
+          <p className="status-line" data-k="playerStatus">{word(p.vlc, 'VLC') + tr('；', '; ') + word(p.mpv, 'mpv')}</p>
+          <input className="text-in" type="password" autoComplete="off" data-k="vlcpw"
+                 placeholder={set ? tr('VLC 网页界面密码：已保存（输入可更换）', 'VLC web interface password: saved (type to change)') : tr('VLC 网页界面密码', 'VLC web interface password')}
+                 aria-label={tr('VLC 网页界面密码', 'VLC web interface password')}
+                 onBlur={(e) => savePw(e.currentTarget)} onKeyDown={(e) => { if(e.key === 'Enter') savePw(e.currentTarget); }} />
+          <details className="hint setup">
+            <summary>{tr('怎么开启', 'How to set it up')}</summary>
+            <p>{tr('VLC：工具 → 偏好设置 → 左下角“显示设置”选“全部” → 界面 → 主界面，勾选“Web”；再到 主界面 → Lua，在“Lua HTTP 密码”里填一个密码，保存后重启 VLC，把同样的密码填在上面。',
+                   'VLC: Tools → Preferences → "Show settings: All" (bottom left) → Interface → Main interfaces, tick "Web"; then Main interfaces → Lua, enter a "Lua HTTP password", save, restart VLC and enter the same password above.')}</p>
+            <p>{tr('mpv：在 mpv.conf 里加一行 ' + MPV_LINE + '，重启 mpv 即可。', 'mpv: add the line ' + MPV_LINE + ' to mpv.conf and restart mpv.')}</p>
+          </details>
+        </>
+      )}
+    </>
+  );
+}
+const MPV_LINE = String.raw`input-ipc-server=\\.\pipe\mpvsocket`;
+
 function SyncCard() {
   const tr = useTr();
   const delayMs = useApp(s => s.delayMs), autoBuf = useApp(s => s.autoBuf);
@@ -156,7 +196,7 @@ function SyncCard() {
       <Range id="ctlDelay" min={220} max={1200} step={10} value={delayMs} onInput={(v) => setDelay(v, false)} />
       <label className="sw-row">
         <span className="sw-text">{tr('自动缓冲', 'Automatic buffer')}
-          <span className="sw-state">{tr('持续卡顿时自动加大；稳定后平滑降回你设定的值（刚卡过的水位会先保持 10 分钟以上，避免来回变化）', 'Raised on repeated dropouts; glides back to your value once stable (a level that just failed is kept for 10 minutes or more, so the delay does not keep changing)')}</span></span>
+          <span className="sw-state">{tr('持续卡顿时自动加大，不会自动调小：缓冲不变，播放器的音频提前量就不变。想要更小的缓冲可以手动拖动。', 'Raised on repeated dropouts, never lowered automatically: a steady buffer keeps the player\'s audio advance steady. Drag it down by hand for a smaller one.')}</span></span>
         <Switch id="ctlAuto" checked={autoBuf} remote onChange={(v) => send({type: 'set', auto: v})} />
       </label>
       <p id="autoNote" className="status-line" role="status">{auto ? srv(auto, 'note') : ''}</p>
@@ -167,9 +207,10 @@ function SyncCard() {
         {av && av.calibrated
           ? tr('已按麦克风校准实测。', 'Measured by the microphone calibration. ')
           : tr('估算值（未做麦克风校准）；运行一次“自动校准”会更准。', 'Estimate (no microphone calibration yet); run Auto calibrate once for a measured value. ')}
-        {tr(`看电影时，设备比电脑画面晚这么多出声。在播放器里把音频提前这个值，声画就能对上：VLC 按 J 键约 ${presses} 次（每次提前 50 ms）；其他播放器在“音频延迟 / 音频同步”里填 −${avMs ?? 0} ms。调整共享缓冲后，这个数会跟着变。网页视频无法调整，只能调小共享缓冲。`,
-            `When watching a film, the devices sound this much later than the PC's picture. Advance the player's audio by this much and picture and sound line up: in VLC press J about ${presses} times (50 ms each); other players: enter −${avMs ?? 0} ms under "audio delay / audio sync". It follows the shared buffer when you change it. Video in a web page cannot be adjusted - only a smaller shared buffer helps there.`)}
+        {tr(`看电影时，设备比电脑画面晚这么多出声。在播放器里把音频提前这个值，声画就能对上：VLC 按 J 键约 ${presses} 次（每次提前 50 ms）；其他播放器在“音频延迟 / 音频同步”里填 −${avMs ?? 0} ms。打开下面的“自动设置播放器”后，VLC / mpv 会自动设好并跟着变化。网页视频无法调整，只能调小共享缓冲。`,
+            `When watching a film, the devices sound this much later than the PC's picture. Advance the player's audio by this much and picture and sound line up: in VLC press J about ${presses} times (50 ms each); other players: enter −${avMs ?? 0} ms under "audio delay / audio sync". With "Set the player automatically" below, VLC / mpv are set and kept in step for you. Video in a web page cannot be adjusted - only a smaller shared buffer helps there.`)}
       </p>
+      <PlayersRow />
       <div className="sep" />
       <div className="btns">
         <button type="button" className="btn" id="ctlTestAll" onClick={() => send({type: 'test', role: 'ALL'})}><Icon id="i-wave" />{tr('依次测试所有声道', 'Test every channel in turn')}</button>
