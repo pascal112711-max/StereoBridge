@@ -393,7 +393,7 @@ def join_qr(urls: list[str]) -> list[dict]:
 class StereoBridge:
     def __init__(self, demo: bool, demo_kind: str = "stereo",
                  settings_path: Path | None = None, renderer: sr.SpatialRenderer | None = None,
-                 join_urls: list[str] | None = None):
+                 join_urls: list[str] | None = None, join_source=None):
         self.demo = demo
         self.demo_kind = demo_kind
         self.settings = Settings(settings_path)
@@ -456,6 +456,7 @@ class StereoBridge:
         self.metro_click = sr.metronome_click()
         self.metro_thump = sr.metronome_thump()
         self.join = join_qr(join_urls or [])
+        self.join_source = join_source           # () -> [url]: checked again while running (join_loop)
         self.started_at = time.monotonic()
         self._save_handle: asyncio.TimerHandle | None = None
 
@@ -1237,6 +1238,23 @@ class StereoBridge:
             await asyncio.sleep(1.0)
             await self.auto_buffer_tick()
 
+    async def join_loop(self) -> None:
+        """The PC's addresses change while it runs: the hotspot is turned on after the service started, the
+        Wi-Fi gets a new address, a VPN connects.  Keep the "scan to join" code on the right one."""
+        while True:
+            await asyncio.sleep(JOIN_REFRESH_S)
+            try:
+                urls = await asyncio.to_thread(self.join_source)
+            except Exception:                          # a failed look-up keeps the last good links
+                continue
+            if not urls or urls == [j["url"] for j in self.join]:
+                continue
+            self.join = join_qr(urls)
+            print(T(f"[NET] 网络变化，扫码地址改为 {urls[0]}", f"[NET] Network changed, the join address is now {urls[0]}"),
+                  flush=True)
+            if self.controllers:
+                await self.broadcast(self.controllers, {"type": "join", "join": self.join})
+
     async def state_loop(self) -> None:
         while True:
             await asyncio.sleep(0.25)
@@ -1373,6 +1391,8 @@ class StereoBridge:
         self.capture_thread = threading.Thread(target=target, daemon=True, name="AudioCapture")
         self.capture_thread.start()
         self.tasks += [asyncio.create_task(self.auto_buffer_loop()), asyncio.create_task(self.state_loop())]
+        if self.join_source is not None:
+            self.tasks.append(asyncio.create_task(self.join_loop()))
 
     async def cleanup(self, app: web.Application) -> None:
         self.flush_save_now()                         # Ctrl+C never loses the last slider move
@@ -1522,27 +1542,142 @@ def play_test() -> int:
     return 0
 
 
-def private_ips():
+# Adapters whose addresses a phone on the PC's hotspot or home Wi-Fi cannot reach: VPNs, virtual machines,
+# proxy TUN devices, Bluetooth.  Matched against the adapter's description and name (lower case).
+VIRTUAL_HINTS = ("vpn", "virtual", "hyper-v", "vethernet", "vmware", "virtualbox", "vbox", "radmin", "hamachi",
+                 "zerotier", "tailscale", "wireguard", "wintun", "tap-windows", "tap adapter", "docker", "wsl",
+                 "loopback", "bluetooth", "npcap", "openvpn", "clash", "sing-box", "v2ray", "anyconnect",
+                 "fortinet", "sangfor", "easyconnect", "pangp", "global protect")
+# Address ranges of the same kind, for when the adapter is not known: Radmin VPN (26/8), Hamachi (25/8),
+# Tailscale and carrier NAT (100.64/10), proxy "fake IP" TUN modes (198.18/15), link-local (169.254/16).
+VIRTUAL_NETS = tuple(ipaddress.ip_network(n) for n in
+                     ("26.0.0.0/8", "25.0.0.0/8", "100.64.0.0/10", "198.18.0.0/15", "169.254.0.0/16"))
+JOIN_REFRESH_S = 3.0          # how often the "scan to join" address is checked again (hotspot turned on later...)
+
+
+def _windows_adapters() -> list[dict] | None:
+    """IPv4 addresses with their adapter (GetAdaptersAddresses), or None when that is not available."""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        from ctypes import POINTER, c_char_p, c_int, c_uint64, c_ulong, c_ubyte, c_ushort, c_void_p, c_wchar_p
+
+        class SOCKADDR(ctypes.Structure):
+            _fields_ = [("family", c_ushort), ("data", c_ubyte * 14)]
+
+        class SOCKET_ADDRESS(ctypes.Structure):
+            _fields_ = [("lpSockaddr", POINTER(SOCKADDR)), ("iSockaddrLength", c_int)]
+
+        class UNICAST(ctypes.Structure):
+            pass
+        UNICAST._fields_ = [("Length", c_ulong), ("Flags", c_ulong), ("Next", POINTER(UNICAST)),
+                            ("Address", SOCKET_ADDRESS)]
+
+        class ADAPTER(ctypes.Structure):
+            pass
+        ADAPTER._fields_ = [
+            ("Length", c_ulong), ("IfIndex", c_ulong), ("Next", POINTER(ADAPTER)), ("AdapterName", c_char_p),
+            ("FirstUnicastAddress", POINTER(UNICAST)), ("FirstAnycastAddress", c_void_p),
+            ("FirstMulticastAddress", c_void_p), ("FirstDnsServerAddress", c_void_p), ("DnsSuffix", c_wchar_p),
+            ("Description", c_wchar_p), ("FriendlyName", c_wchar_p), ("PhysicalAddress", c_ubyte * 8),
+            ("PhysicalAddressLength", c_ulong), ("Flags", c_ulong), ("Mtu", c_ulong), ("IfType", c_ulong),
+            ("OperStatus", c_int), ("Ipv6IfIndex", c_ulong), ("ZoneIndices", c_ulong * 16),
+            ("FirstPrefix", c_void_p), ("TransmitLinkSpeed", c_uint64), ("ReceiveLinkSpeed", c_uint64),
+            ("FirstWinsServerAddress", c_void_p), ("FirstGatewayAddress", c_void_p)]
+
+        get = ctypes.WinDLL("iphlpapi").GetAdaptersAddresses
+        flags = 0x0002 | 0x0004 | 0x0008 | 0x0080   # skip anycast, multicast, DNS servers; include gateways
+        size = c_ulong(32768)
+        for _ in range(4):
+            buf = ctypes.create_string_buffer(size.value)
+            rc = get(socket.AF_INET, flags, None, buf, ctypes.byref(size))
+            if rc == 0:
+                break
+            if rc != 111:                            # ERROR_BUFFER_OVERFLOW: try again with the size asked for
+                return None
+        else:
+            return None
+        out = []
+        node = ctypes.cast(buf, POINTER(ADAPTER))
+        while node:
+            a = node.contents
+            u = a.FirstUnicastAddress
+            while u:
+                sa = u.contents.Address.lpSockaddr
+                if sa and sa.contents.family == socket.AF_INET:
+                    out.append({"ip": socket.inet_ntoa(bytes(sa.contents.data[2:6])),
+                                "name": a.FriendlyName or "", "desc": a.Description or "",
+                                "iftype": int(a.IfType), "up": a.OperStatus == 1,
+                                "gateway": bool(a.FirstGatewayAddress)})
+                u = u.contents.Next
+            node = a.Next
+        return out
+    except (OSError, AttributeError, ValueError):
+        return None
+
+
+def is_virtual(ip: str, name: str = "", desc: str = "") -> bool:
+    """An address a phone on the same Wi-Fi cannot reach (VPN, virtual machine, proxy TUN...).  The Windows
+    Mobile Hotspot sits on "Microsoft Wi-Fi Direct Virtual Adapter", so 192.168.137.x is never virtual."""
+    if ip.startswith("192.168.137."):
+        return False
+    try:
+        a = ipaddress.ip_address(ip)
+    except ValueError:
+        return True
+    if a.is_loopback or any(a in n for n in VIRTUAL_NETS):
+        return True
+    text = f"{name} {desc}".lower()
+    return any(h in text for h in VIRTUAL_HINTS) or re.search(r"\btun\b", text) is not None
+
+
+def adapter_rank(ad: dict) -> tuple[int, str]:
+    """Hotspot first, then the adapter that has a router (the Wi-Fi or cable the PC is really on), then other
+    real adapters; private addresses before public ones within a tier."""
+    ip = ad["ip"]
+    if ip.startswith("192.168.137."):
+        return (0, ip)
+    private = ipaddress.ip_address(ip).is_private
+    if ad.get("gateway"):
+        return (1 if private else 2, ip)
+    return (3 if private else 4, ip)
+
+
+def private_ips() -> list[str]:
+    """The PC's addresses a phone could open, most likely first.  Virtual adapters (VPN, Hyper-V, Radmin,
+    proxy TUN...) are left out unless nothing else is there, so the QR code does not jump between them."""
+    adapters = _windows_adapters()
+    if adapters is not None:
+        live = [ad for ad in adapters if ad["up"] and not ad["ip"].startswith(("127.", "169.254."))]
+        real = [ad for ad in live if not is_virtual(ad["ip"], ad["name"], ad["desc"])]
+        if real:
+            return list(dict.fromkeys(ad["ip"] for ad in sorted(real, key=adapter_rank)))
+        return sorted({ad["ip"] for ad in live}, key=ip_rank)
     addresses = set()
     try:
         for item in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
             ip = item[4][0]
-            if not ip.startswith("127."):
+            if not ip.startswith(("127.", "169.254.")):
                 addresses.add(ip)
     except OSError:
         pass
-    return sorted(addresses, key=ip_rank)
+    real = [ip for ip in addresses if not is_virtual(ip)]
+    return sorted(real or addresses, key=ip_rank)
 
 
 def ip_rank(ip: str) -> tuple[int, str]:
     """Most likely phone-reachable address first: Windows Mobile Hotspot / ICS (192.168.137.x), then home
-    routers (192.168.x), then 10.x, then 172.16/12 (often Hyper-V / VPN / Docker adapters)."""
+    routers (192.168.x), then 10.x, then 172.16/12 (often Hyper-V / VPN / Docker adapters), then public
+    addresses, and VPN / proxy ranges last."""
     try:
         a = ipaddress.ip_address(ip)
     except ValueError:
         return (9, ip)
     if ip.startswith("192.168.137."):
         return (0, ip)
+    if is_virtual(ip):
+        return (8, ip)
     if ip.startswith("192.168."):
         return (1, ip)
     if ip.startswith("10."):
@@ -1614,7 +1749,8 @@ def main():
                                      fold_side=not args.no_side_fold)
     links = join_urls(args.host, args.port)
     bridge = StereoBridge(demo, "quad" if args.demo4 else "stereo",
-                          None if args.no_persist else SETTINGS_FILE, renderer, join_urls=links)
+                          None if args.no_persist else SETTINGS_FILE, renderer, join_urls=links,
+                          join_source=(lambda: join_urls(args.host, args.port)) if args.host in ("0.0.0.0", "") else None)
     print(f"\n========== StereoBridge {APP_VERSION} ==========")
     print(T("无需配对码：连上这台电脑的热点，打开下面的地址即可。",
             "No pairing code: join this PC's hotspot and open the address below."))
@@ -1624,8 +1760,8 @@ def main():
                 "Listening on this PC only. For phones, specify a trusted interface with --host."))
     elif args.host == "0.0.0.0":
         print(T(f"电脑: http://127.0.0.1:{args.port}", f"PC: http://127.0.0.1:{args.port}"))
-        for ip in private_ips():
-            print(T(f"手机: http://{ip}:{args.port}", f"Phone: http://{ip}:{args.port}"))
+        for url in links:
+            print(T(f"手机: {url}", f"Phone: {url}"))
     else:
         # Bound to one interface only: 127.0.0.1 would NOT work, the PC's browser must use this address too.
         print(T(f"电脑和手机: http://{args.host}:{args.port}", f"PC and phones: http://{args.host}:{args.port}"))

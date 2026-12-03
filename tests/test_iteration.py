@@ -416,6 +416,70 @@ def test_join_urls_prefer_the_hotspot_address(monkeypatch):
     assert not any("pin" in u for u in urls)
 
 
+def _ad(ip, name="Wi-Fi", desc="Realtek WiFi NIC", up=True, gateway=False):
+    return {"ip": ip, "name": name, "desc": desc, "iftype": 71, "up": up, "gateway": gateway}
+
+
+def test_join_address_skips_vpn_and_virtual_adapters(monkeypatch):
+    """The QR code used to jump between the Wi-Fi, Radmin VPN and whatever getaddrinfo listed first."""
+    assert srv.is_virtual("26.53.80.31", "Radmin VPN", "Famatech Radmin VPN Ethernet Adapter")
+    assert srv.is_virtual("198.18.0.1") and srv.is_virtual("100.100.1.2") and srv.is_virtual("169.254.3.4")
+    assert srv.is_virtual("172.25.48.1", "vEthernet (WSL)", "Hyper-V Virtual Ethernet Adapter")
+    assert srv.is_virtual("10.8.0.2", "OpenVPN TAP", "TAP-Windows Adapter V9")
+    # the Windows hotspot runs on a "virtual" Wi-Fi Direct adapter, and is the best address of all
+    assert not srv.is_virtual("192.168.137.1", "Local Area Connection* 10", "Microsoft Wi-Fi Direct Virtual Adapter #2")
+    assert not srv.is_virtual("142.231.71.228", "Wi-Fi", "Realtek 8922AE WiFi 7 PCI-E NIC")
+
+    ads = [_ad("26.53.80.31", "Radmin VPN", "Famatech Radmin VPN Ethernet Adapter", gateway=True),
+           _ad("169.254.156.95", "Wi-Fi 2", up=False),
+           _ad("142.231.71.228", gateway=True),
+           _ad("192.168.56.1", "Ethernet 3", "VirtualBox Host-Only Ethernet Adapter"),
+           _ad("192.168.137.1", "Local Area Connection* 10", "Microsoft Wi-Fi Direct Virtual Adapter #2"),
+           _ad("127.0.0.1", "Loopback Pseudo-Interface 1", "Software Loopback Interface 1")]
+    monkeypatch.setattr(srv, "_windows_adapters", lambda: ads)
+    assert srv.private_ips() == ["192.168.137.1", "142.231.71.228"]
+    ads.pop(4)                                                    # hotspot turned off
+    assert srv.private_ips() == ["142.231.71.228"]
+    ads[:] = [_ad("192.168.1.20", "Ethernet 2"), _ad("192.168.0.8", gateway=True)]
+    assert srv.private_ips() == ["192.168.0.8", "192.168.1.20"], "the adapter with a router comes first"
+    ads[:] = [_ad("26.53.80.31", "Radmin VPN", "Famatech Radmin VPN Ethernet Adapter")]
+    assert srv.private_ips() == ["26.53.80.31"], "nothing better: still offer something"
+    # no adapter information (not Windows): ranges alone keep VPN addresses out of the first place
+    monkeypatch.setattr(srv, "_windows_adapters", lambda: None)
+    monkeypatch.setattr(srv.socket, "getaddrinfo",
+                        lambda *a, **k: [(0, 0, 0, "", (ip, 0)) for ip in ("26.53.80.31", "192.168.1.5", "169.254.1.1")])
+    assert srv.private_ips() == ["192.168.1.5"]
+
+
+def test_join_address_follows_network_changes(monkeypatch):
+    """Hotspot turned on after the service started: the control panel's QR code moves to it by itself."""
+    monkeypatch.setattr(srv, "JOIN_REFRESH_S", 0.01)
+
+    async def go():
+        b = make(join_urls=["http://142.231.71.228:8765/"])
+        current = ["http://142.231.71.228:8765/"]
+        b.join_source = lambda: list(current)
+        ctl, _ = await connect(b, "10.20.11.1", "CONTROL")
+        task = asyncio.create_task(b.join_loop())
+        try:
+            await asyncio.sleep(0.05)
+            assert ctl.msgs("join") == [], "nothing changed, nothing sent"
+            current[:] = ["http://192.168.137.1:8765/", "http://142.231.71.228:8765/"]
+            await asyncio.sleep(0.08)
+            sent = ctl.msgs("join")
+            assert len(sent) == 1 and sent[0]["join"][0]["url"] == "http://192.168.137.1:8765/"
+            assert len(sent[0]["join"][0]["rows"]) >= 21
+            assert b.join[0]["url"] == "http://192.168.137.1:8765/"
+            later, _ = await connect(b, "10.20.11.2", "CONTROL")  # a panel opened later gets it in hello
+            assert later.msgs("hello")[0]["join"][0]["url"] == "http://192.168.137.1:8765/"
+            current[:] = []                                     # a failed look-up keeps the last good links
+            await asyncio.sleep(0.05)
+            assert b.join[0]["url"] == "http://192.168.137.1:8765/"
+        finally:
+            task.cancel()
+    run(go())
+
+
 def test_console_qr_falls_back_when_the_console_cannot_draw_it(monkeypatch, capsys):
     srv.print_join_qr("http://192.168.137.1:8765/")
     out = capsys.readouterr().out

@@ -514,15 +514,20 @@ function openSocket(): void {
     else if(m.type === 'config') applyConfig(m);
     else if(m.type === 'state') onState(m as unknown as CtlState);
     else if(m.type === 'device') onDeviceMsg(m);
+    else if(m.type === 'join') setJoin(m.join);       // the PC's address changed (hotspot turned on...)
   };
   ws.onclose = () => { if(socket === ws && running) scheduleRetry(); };
+}
+// "Scan to join" links: sent in the control panel's hello, and again whenever the PC's address changes.
+function setJoin(v: unknown): void {
+  if(Array.isArray(v)) patch({join: (v as JoinItem[]).filter(j => j && typeof j.url === 'string')});
 }
 function onHello(m: Record<string, unknown>): void {
   resetClock();                // PC clock and frame counter are re-learned on every (re)connect
   hello = true; everConnected = true; retries = 0; phase = 'live';
   duplicates = Array.isArray(m.duplicates) ? m.duplicates.filter((x): x is string => typeof x === 'string') : [];
   serverVersion = typeof m.version === 'string' ? m.version : null;
-  if(Array.isArray(m.join)) patch({join: (m.join as JoinItem[]).filter(j => j && typeof j.url === 'string')});
+  setJoin(m.join);
   if(m.config) applyConfig(m.config as Record<string, unknown>);
   if(syncTimer) clearInterval(syncTimer);
   for(let i = 0; i < 5; i++) setTimeout(askSync, i * 120);
