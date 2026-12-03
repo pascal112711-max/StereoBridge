@@ -1,35 +1,39 @@
 // The player engine: receives 20 ms PCM packets over the websocket, keeps a clock in step with the PC,
 // and plays from a shared ring buffer so every device sounds at the same moment.
 //
-// It deliberately lives outside React.  The audio callback (a ScriptProcessorNode: the only audio path
-// that works over plain http on the LAN) runs on the page's main thread, so nothing here waits for a
-// render, and the interface is only told what changed (store.patch), about once a second while playing.
+// It deliberately lives outside React, and the interface is only told what changed (store.patch), about once
+// a second while playing.  The audio itself is rendered by the shared playback core (player.ts):
+//  - on https pages on the browser's audio thread (AudioWorkletNode + player.worklet.ts): it cannot be delayed
+//    by the page and knows the exact audio-clock time of every block;
+//  - on plain http (the LAN page without a certificate) by a ScriptProcessorNode on the page's main thread,
+//    the only audio path such a page gets.
 import { APP_VERSION } from '../version';
 import { prefs } from '../prefs';
 import { tr, srv, onLang } from '../i18n';
-import { BUFFER_SIZE, IS_IOS, IS_MOBILE, OUT_MODE, deviceKind, deviceName } from '../platform';
-import { CAPACITY, PAIRS, RATE, ROLES, channelsFor, isPair, isRear, isRole, pairOf, roleLabel, roleName, roleShort,
+import { BUFFER_SIZE, IS_DESKTOP_APP, IS_IOS, IS_MOBILE, OUT_MODE, deviceKind, deviceName } from '../platform';
+import { PAIRS, RATE, ROLES, channelsFor, isPair, isRear, isRole, pairOf, roleLabel, roleName, roleShort,
          type Channel, type Role } from './roles';
 import { appStore, patch, type CtlState, type FxLevel, type FxPref, type JoinItem, type NowPlaying, type Source,
          type Status } from './store';
+import { Player } from './player';
+import type { ToWorklet, WorkletStats } from './player.worklet';
+import workletUrl from './player.worklet.ts?worker&url';
 
 const PAGE_VER = APP_VERSION;
 
 // ---- state ----
-interface Voice {            // one per channel this device plays
-  ch: Channel; ring: Float32Array; head: number | null; buf: Float32Array | null;
-  glide?: boolean; corr?: number; last?: number; gone?: boolean
-}
 type Phase = 'idle' | 'connecting' | 'reconnecting' | 'live';
 type AudioEvent = AudioProcessingEvent;
+type Engine = 'script' | 'worklet';
 
-const rings = [new Float32Array(CAPACITY), new Float32Array(CAPACITY)];
-const ids = new Uint32Array(CAPACITY);
-let voices: Voice[] = [];
+const player = new Player();             // the ScriptProcessor path renders with this one; the worklet has its own
+let engineMode: Engine = 'script', wnode: AudioWorkletNode | null = null, wstats: WorkletStats | null = null, wstatsAt = 0;
+let clockTimer: ReturnType<typeof setInterval> | null = null, httpsPort = 0;
+let capSink: ((m: {l: Float32Array; r: Float32Array; ctxTime: number; heads: (number | null)[]}) => void) | null = null;
 let socket: WebSocket | null = null, ctx: AudioContext | null = null, node: ScriptProcessorNode | null = null;
 let wakeLock: WakeLockSentinel | null = null;
 let running = false, phase: Phase = 'idle', session: {role: Role} | null = null, everConnected = false;
-let anchorFrame: number | null = null, anchorMs: number | null = null, offsetMs: number | null = null, latestFrame = 0, skewRun = 0;
+let offsetMs: number | null = null, latestFrame = 0;
 let syncId = 0, bestRtt = Infinity; const syncPending = new Map<number, number>();
 let packets = 0, glitches = 0, lastGlitchAt = 0, lastPacketAt = 0;
 let hello = false, playing = false, peak = 0, level = 0, retries = 0;
@@ -64,37 +68,34 @@ function audioCtor(): typeof AudioContext | undefined {
   return window.AudioContext || (window as unknown as {webkitAudioContext?: typeof AudioContext}).webkitAudioContext;
 }
 
+// ---- the playback core, wherever it runs ----
+function toWorklet(m: ToWorklet, transfer?: Transferable[]): void {
+  if(wnode) wnode.port.postMessage(m, transfer || []);
+}
+/** The settings the core plays with: delay, per-channel offsets, left/right swap, speaker ceiling. */
+function pushCfg(): void {
+  player.delayMs = delayMs; player.trims = {...trims}; player.swap = swapLR; player.ceil = speakerCeil();
+  toWorklet({t: 'cfg', delayMs, trims: {...trims}, swap: swapLR, ceil: speakerCeil()});
+}
+function setChannels(chs: Channel[]): void { player.setChannels(chs); toWorklet({t: 'chs', chs}); }
+/** Playheads jump to their target on the next buffer (all channels, or these). */
+function jumpVoices(chs?: string[]): void { player.jump(chs); toWorklet({t: 'jump', chs}); }
+function channelCount(): number { return session ? channelsFor(session.role).length : 0; }
+function coreAhead(): number | null { return engineMode === 'worklet' ? (wstats ? wstats.ahead : null) : player.ahead(); }
+
 function resetClock(): void {
   // latestFrame too: after the PC service restarts its frame counter starts again at 0, and a stale
   // (larger) value made the "buffer margin" read as 60000 ms on reconnected devices.
-  anchorFrame = anchorMs = offsetMs = null; skewRun = 0; latestFrame = 0;
-  voices.forEach(v => { v.head = null; });
+  offsetMs = null; latestFrame = 0;
+  player.resetClock(); toWorklet({t: 'reset'});
   bestRtt = Infinity; syncPending.clear(); syncSamples = []; syncCount = 0; syncRef = null; hello = false; playing = false;
 }
 function resetAll(): void {
-  rings[0].fill(0); rings[1].fill(0); ids.fill(0); latestFrame = 0;
+  setChannels(session ? channelsFor(session.role) : []);
+  latestFrame = 0; player.glitches = 0; wstats = null;
   packets = glitches = 0; lastGlitchAt = lastPacketAt = 0; peak = level = 0; retries = 0;
   latMs = null; duplicates = [];
   endMsg = null; resetClock();
-}
-
-// ---- audio ----
-// 4-point Catmull-Rom interpolation.  Phones often run at 44.1 kHz and the playhead is fractional; the old
-// linear interpolation dulled the treble and added audible aliasing ("fizz") on such devices.
-function sampleAt(arr: Float32Array, frame: number): number | null {
-  const i = Math.floor(frame);
-  if(i < 0) return null;
-  const at = i % CAPACITY;
-  if(ids[at] !== ((i + 1) >>> 0)) return null;
-  const at2 = (i + 1) % CAPACITY;
-  if(ids[at2] !== ((i + 2) >>> 0)) return arr[at];
-  const t = frame - i, y1 = arr[at], y2 = arr[at2];
-  if(t === 0) return y1;
-  const at0 = (i + CAPACITY - 1) % CAPACITY, at3 = (i + 2) % CAPACITY;
-  const y0 = (i >= 1 && ids[at0] === (i >>> 0)) ? arr[at0] : y1;
-  const y3 = ids[at3] === ((i + 3) >>> 0) ? arr[at3] : y2;
-  const c1 = 0.5 * (y2 - y0), c2 = y0 - 2.5 * y1 + 2 * y2 - 0.5 * y3, c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);
-  return ((c3 * t + c2) * t + c1) * t + y1;
 }
 
 // When will the buffer being filled right now actually be heard?  Every phone/tablet has its own output
@@ -112,7 +113,7 @@ function sampleAt(arr: Float32Array, frame: number): number | null {
 // (a whole device burst on phones).  Each callback does consume exactly one buffer, though, so the clock is
 // that count, steered gently towards playbackTime; it only follows playbackTime at once after a real gap
 // (an underrun or a suspended context: the jump is then most of a buffer or more).
-let ctxMap: number | null = null, ctxMapMiss = 0;   // performance.now() time at which context time 0 is heard
+let ctxMap: number | null = null, ctxMapMiss = 0, ctxMapN = 0;   // performance.now() time at which context time 0 is heard
 let playClock: number | null = null;                // smoothed context time (s) at which this buffer is played
 function playTime(e: AudioEvent): number {
   const step = e.outputBuffer.length / e.outputBuffer.sampleRate, measured = e.playbackTime;
@@ -120,26 +121,65 @@ function playTime(e: AudioEvent): number {
   else{ playClock += step; playClock += (measured - playClock) * 0.02; }
   return playClock;
 }
-function heardAt(e: AudioEvent): number | null {
-  if(!ctx || typeof e.playbackTime !== 'number') return null;
+// getOutputTimestamp() is the exact answer, and it is followed even when the device's real output latency
+// changes (Bluetooth, a phone growing its output buffer): that is what keeps the device in sync.  Only an
+// absurd reading (heard more than TS_MAX_MS after now, before now, or a stale timestamp) is ignored; if
+// nothing but absurd readings come, the timestamp is switched off for this context and the device falls back
+// to currentTime + the reported output latency.  (A 1 s limit once took a phone whose latency really was
+// just over 1 s for broken, and moved it by almost a second.)
+const TS_MAX_MS = 3000;
+let tsBad = 0, tsOff = false;
+const clockDiag = {ts: -1, fb: -1, tsage: -1, tslag: -1};     // ms, sent with the stats (diagnosis)
+/** Update the smoothed map from the audio clock to performance.now() (when a sample is heard). */
+function updateCtxMap(): void {
+  if(!ctx) return;
   let m: number | null = null;
   try{
-    const c = ctx;
-    if(c.getOutputTimestamp){
+    const c = ctx, now = performance.now(), t = c.currentTime * 1000;
+    const fbLat = (c.outputLatency || c.baseLatency || 0) * 1000;
+    clockDiag.fb = Math.round(fbLat);
+    if(c.getOutputTimestamp && !tsOff){
       const ts = c.getOutputTimestamp();
-      if(ts && ts.performanceTime! > 0 && ts.contextTime! > 0) m = ts.performanceTime! - ts.contextTime! * 1000;
+      if(ts && ts.performanceTime! > 0 && ts.contextTime! > 0){
+        const tm = ts.performanceTime! - ts.contextTime! * 1000, lat = tm + t - now, age = now - ts.performanceTime!;
+        clockDiag.ts = Math.round(lat); clockDiag.tsage = Math.round(age); clockDiag.tslag = Math.round(t - ts.contextTime! * 1000);
+        if(lat > -20 && lat < TS_MAX_MS && age < 500){ m = tm; tsBad = 0; }
+        else if(++tsBad >= 20) distrustTimestamps();
+      }
     }
-    if(m === null) m = performance.now() - c.currentTime * 1000 + (c.outputLatency || c.baseLatency || 0) * 1000;
+    if(m === null) m = now - t + fbLat;
   }catch{ m = null; }
   if(m !== null && isFinite(m)){
-    if(ctxMap === null || (Math.abs(m - ctxMap) > 80 && ++ctxMapMiss >= 8)){ ctxMap = m; ctxMapMiss = 0; }   // first, or the output path really changed (e.g. Bluetooth)
-    else if(Math.abs(m - ctxMap) <= 80){ ctxMapMiss = 0; ctxMap += (m - ctxMap) * 0.02; }
+    // first, or the output path really changed (e.g. Bluetooth): start again
+    if(ctxMap === null || (Math.abs(m - ctxMap) > 80 && ++ctxMapMiss >= 8)){ ctxMap = m; ctxMapMiss = 0; ctxMapN = 1; }
+    // the first 50 readings are averaged (settled within seconds), then a slow average follows drift
+    else if(Math.abs(m - ctxMap) <= 80){ ctxMapMiss = 0; ctxMap += (m - ctxMap) * Math.max(0.02, 1 / ++ctxMapN); }
   }
+}
+function distrustTimestamps(): void {
+  tsOff = true; tsBad = 0;
+  ctxMap = null; ctxMapMiss = 0; ctxMapN = 0;
+  player.jump();
+  if(engineMode === 'worklet') toWorklet({t: 'jump'});
+}
+function heardAt(e: AudioEvent): number | null {
+  if(!ctx || typeof e.playbackTime !== 'number') return null;
+  updateCtxMap();
   return ctxMap === null ? null : ctxMap + playTime(e) * 1000;
+}
+// The worklet's clock: every 100 ms it is told the PC time at which context time 0 is heard (the map above
+// plus the clock offset to the PC); it adds its own exact currentTime.
+function clockTick(): void {
+  if(!ctx || engineMode !== 'worklet') return;
+  updateCtxMap();
+  const k = hello && offsetMs !== null && ctxMap !== null ? ctxMap + offsetMs : null;
+  toWorklet({t: 'clock', k});
+  pushCfg();
+  if(ctxMap !== null) audibleDelay(ctxMap + ctx.currentTime * 1000);
 }
 function audibleDelay(heard: number | null): number {
   if(heard === null) return latMs === null ? 0 : latMs;
-  const ms = clamp(heard - performance.now(), 0, 800);
+  const ms = clamp(heard - performance.now(), 0, 3000);
   latMs = latMs === null ? ms : latMs + (ms - latMs) * 0.05;   // for the display and the stats only
   return latMs;
 }
@@ -177,13 +217,8 @@ function growOutput(): void {
   if(fxPref === 'auto' && fxAuto === 'full'){ fxAuto = 'lite'; applyFx(); }
 }
 
-// ---- output protection ----
-// The output must never reach full scale.  The playhead's cubic interpolation (44.1 kHz phones, sync
-// corrections) can overshoot loud passages past +-1, and the phone then flat-tops them: crackle.  With
-// speaker protection on (phones / tablets) peaks are held about 3 dB lower as well, so a small speaker
-// and its amplifier are not overdriven at high volume.  Runs inside the audio callback (no extra node,
-// so no extra latency and no change to the timing every device lines up on).
-let limGain = 1, ceilPct = 100;
+// ---- output protection (Player.protect, inside the render) ----
+let ceilPct = 100;
 // "Speaker maximum" (30-100 %): the loudest this device's speaker plays cleanly, set by its user with the
 // test sound.  100 % = just under full scale; phones and tablets start at 72 % (about -3 dB).
 function speakerCeil(): number { return 0.97 * ceilPct / 100; }
@@ -217,138 +252,51 @@ export function testCeiling(): void {
     if(ac !== ctx) setTimeout(() => ac.close().catch(() => {}), 2800);
   }catch{ /* no audio on this device */ }
 }
-function protectOutput(o0: Float32Array, o1: Float32Array, ceil: number, rate: number): void {
-  const n = o0.length;
-  let pk = 0;
-  for(let i = 0; i < n; i++){
-    const a = o0[i] < 0 ? -o0[i] : o0[i], b = o1[i] < 0 ? -o1[i] : o1[i];
-    if(a > pk) pk = a;
-    if(b > pk) pk = b;
-  }
-  const need = pk > ceil ? ceil / pk : 1, g0 = limGain;
-  const g1 = need < g0 ? need : Math.min(1, g0 + (need - g0) * (1 - Math.exp(-n / (0.3 * rate))));   // release ~0.3 s
-  if(g0 !== 1 || g1 !== 1){
-    // the whole block is known: reach the lower gain just before the first sample that would be too loud
-    let reach = n;
-    if(g1 < g0){
-      for(let i = 0; i < n; i++){
-        const a = Math.max(o0[i] < 0 ? -o0[i] : o0[i], o1[i] < 0 ? -o1[i] : o1[i]);
-        if(a * g0 > ceil){ reach = Math.min(n, Math.max(24, i)); break; }
-      }
-    }
-    for(let i = 0; i < n; i++){
-      const g = i < reach ? g0 + (g1 - g0) * (i + 1) / reach : g1;
-      o0[i] *= g; o1[i] *= g;
-    }
-  }
-  limGain = g1;
-  // soft knee: what is left above 90 % of the ceiling bends smoothly towards it instead of clipping
-  const k = ceil * 0.9, room = ceil - k;
-  for(const o of [o0, o1]){
-    for(let i = 0; i < n; i++){
-      const x = o[i], a = x < 0 ? -x : x;
-      if(a > k){ const y = k + room * Math.tanh((a - k) / room); o[i] = x < 0 ? -y : y; }
-    }
-  }
-}
-
+// The ScriptProcessor path (plain http): the core renders on the page's main thread.
 function processAudio(e: AudioEvent): void {
   const o0 = e.outputBuffer.getChannelData(0);
   const o1 = e.outputBuffer.getChannelData(1);
-  o0.fill(0); o1.fill(0);
   if(typeof e.playbackTime === 'number' && ctx && ctx.state === 'running'){
     // a gap of at least one whole extra buffer: a real dropout, not scheduling jitter
     if(lastPbt !== null && e.playbackTime - lastPbt > o0.length / ctx.sampleRate * 2) noteUnderrun();
     lastPbt = e.playbackTime;
   }
-  playing = false;
-  if(!hello || anchorFrame === null || offsetMs === null || !ctx || !voices.length) return;
-  const n = o0.length, step = RATE / ctx.sampleRate;
-  const heard = heardAt(e), lat = audibleDelay(heard);
-  // On the audio clock (no callback jitter) when it can be; otherwise the old estimate.
-  const serverTime = (heard !== null && heard - performance.now() > -50 && heard - performance.now() < 2000
-    ? heard : performance.now() + lat) + offsetMs;
-  let missingAny = false, allLive = true, enough = true, pk = 0;
-  for(const v of voices){
-    if(!v.buf || v.buf.length !== n) v.buf = new Float32Array(n);
-    const targetDelay = Math.max(60, delayMs + (trims[v.ch] || 0));   // each channel has its own offset
-    const desired = anchorFrame + (serverTime - targetDelay - anchorMs!) * RATE / 1000;
-    // Keeping devices aligned.  The playhead is never moved at a block boundary any more - every such move
-    // (the old <= 4 / <= 24 frames per block) is a small step in the waveform, heard as a tick on each
-    // block.  Instead this block is played a little faster or slower (<= 0.2 %, 3.5 cents: inaudible), so
-    // the sound stays continuous while the error closes.  A head more than 10 ms off (a main-thread stall,
-    // a new clock offset) jumps straight to the target once; that seam is faded (see `corr` below).  An
-    // automatic buffer reduction ("glide") is followed at the same 0.2 %, without the jump.
-    let seam = false, speed = 1;
-    const err = v.head === null ? Infinity : desired - v.head, ae = Math.abs(err);
-    if(ae > (v.glide ? 9600 : 480)){ v.head = desired; v.glide = false; seam = true; }
-    else{
-      if(v.glide && ae < 48) v.glide = false;
-      speed = 1 + clamp(err * 0.045 / (n * step), -0.002, 0.002);
-    }
-    const head: number = v.head!, st = step * speed;
-    const live = head >= anchorFrame;
-    let missing = 0, corr = v.corr || 0, last = v.last || 0, gone = !!v.gone;
-    const b = v.buf;
-    for(let i = 0; i < n; i++){
-      const pos = head + i * st;
-      const s = sampleAt(v.ring, pos);
-      const miss = s === null;
-      if(miss && pos >= anchorFrame) missing++;
-      const val = miss ? 0 : s;
-      // De-click: at a seam (data gap starts or ends, playhead jumped) the step between the last sample
-      // played and the new one decays over a few ms instead of being played as a click.
-      if(miss !== gone || seam){ corr = last - val; gone = miss; seam = false; }
-      const out = val + corr;
-      corr *= 0.992;
-      if(corr < 1e-7 && corr > -1e-7) corr = 0;
-      b[i] = out; last = out;
-      if(!miss){ const a = val < 0 ? -val : val; if(a > pk) pk = a; }
-    }
-    v.corr = corr; v.last = last; v.gone = gone;
-    v.head = head + n * st;
-    if(missing > 0) missingAny = true;
-    if(!live) allLive = false;
-    if(missing >= n / 2) enough = false;
+  let heardMs: number | null = null;
+  if(hello && offsetMs !== null && ctx){
+    const heard = heardAt(e), lat = audibleDelay(heard);
+    // On the audio clock (no callback jitter) when it can be; otherwise the old estimate.
+    heardMs = (heard !== null && heard - performance.now() > -50 && heard - performance.now() < 2000
+      ? heard : performance.now() + lat) + offsetMs;
   }
-  if(voices.length === 1){ o0.set(voices[0].buf!); o1.set(voices[0].buf!); }
-  else {                                   // stereo pair: the first channel on the left speaker, the second on the right
-    const a = swapLR ? 1 : 0;
-    o0.set(voices[a].buf!); o1.set(voices[1 - a].buf!);
-  }
-  protectOutput(o0, o1, speakerCeil(), ctx.sampleRate);
-  if(pk > peak) peak = pk;
-  if(missingAny){ glitches++; lastGlitchAt = performance.now(); }
-  playing = allLive && enough;
+  pushCfg();
+  const missed = player.render(o0, o1, ctx ? ctx.sampleRate : RATE, heardMs);
+  if(player.peak > peak) peak = player.peak;
+  player.peak = 0;
+  if(missed){ glitches = player.glitches; lastGlitchAt = performance.now(); }
+  playing = player.playing;
 }
 // What the ScriptProcessor calls.  Kept in a variable so the end-to-end test can wrap it (see `debug`).
 let audioHandler: (e: AudioEvent) => void = processAudio;
 
+// The worklet path: its reports, ten times a second.
+function onWorkletMessage(m: WorkletStats | {t: 'cap'; l: Float32Array; r: Float32Array; ctxTime: number; heads: (number | null)[]}): void {
+  if(m.t === 'cap'){ if(capSink) capSink(m); return; }
+  if(m.glitches > glitches){ glitches = m.glitches; lastGlitchAt = performance.now(); }
+  if(m.peak > peak) peak = m.peak;
+  playing = m.playing;
+  wstats = m; wstatsAt = performance.now();
+}
+
 function receiveAudio(buffer: ArrayBuffer): void {
-  const nch = voices.length === 2 ? 2 : 1;
+  const nch = channelCount() === 2 ? 2 : 1;
   if(buffer.byteLength < 12 + 2 * nch) return;
   const v = new DataView(buffer);
-  const first = v.getUint32(0, true);
-  const firstMs = v.getFloat64(4, true);
-  const count = Math.floor((buffer.byteLength - 12) / (2 * nch));
-  if(anchorFrame === null || anchorMs === null){ anchorFrame = first; anchorMs = firstMs; }
-  else {
-    const predicted = anchorMs + (first - anchorFrame) * 1000 / RATE;
-    const error = firstMs - predicted;
-    if(Math.abs(error) < 100){ anchorMs += error * 0.004; skewRun = 0; } // slowly track PC audio clock drift
-    else if(++skewRun >= 25){          // PC clock jumped (sleep/resume, long stall): learn the new timeline
-      anchorFrame = first; anchorMs = firstMs; skewRun = 0;
-      voices.forEach(x => { x.head = null; });
-    }
-  }
-  for(let i = 0; i < count; i++){
-    const f = first + i, at = f % CAPACITY;
-    for(let c = 0; c < nch; c++) rings[c][at] = v.getInt16(12 + (i * nch + c) * 2, true) / 32768;
-    ids[at] = (f + 1) >>> 0;
-  }
-  if(first + count > latestFrame) latestFrame = first + count;
+  const end = v.getUint32(0, true) + Math.floor((buffer.byteLength - 12) / (2 * nch));
+  if(end > latestFrame) latestFrame = end;
   lastPacketAt = performance.now();
   packets++;
+  if(engineMode === 'worklet') toWorklet({t: 'pkt', b: buffer}, [buffer]);
+  else player.receive(buffer);
 }
 
 function openAudio(): void {
@@ -360,29 +308,68 @@ function openAudio(): void {
   // page, where no counter sees it.  The extra latency is measured and compensated like any other.
   try{ ctx = new AC({latencyHint: OUT_MODE, sampleRate: RATE}); }
   catch{ ctx = new AC({latencyHint: OUT_MODE}); }
-  node = ctx.createScriptProcessor(outBufSize(), 0, 2); // legacy fallback: works over plain HTTP on LAN
-  lastPbt = null; underruns = []; outUnderruns = 0; limGain = 1; ctxMap = null; ctxMapMiss = 0; playClock = null;
-  node.onaudioprocess = audioHandler;
-  connectOutput();
+  lastPbt = null; underruns = []; outUnderruns = 0; player.limGain = 1; ctxMap = null; ctxMapMiss = 0; ctxMapN = 0; playClock = null;
+  tsOff = false; tsBad = 0;
+  engineMode = 'script'; wstats = null;
+  const c = ctx;
   ctx.onstatechange = () => {
     refresh();
     // phone call, Siri, another app took the audio: keep trying to come back instead of staying silent
     if(running && ctx && ctx.state !== 'running' && ctx.state !== 'closed') scheduleResume();
   };
-  ctx.resume().catch(() => {});
+  ctx.resume().catch(() => {});                       // still inside the tap (iOS)
+  if(workletPossible(c)) void openWorklet(c);
+  else openScript(c);
 }
+// https pages (a "secure context") get the browser's audio thread; `?audio=legacy` forces the old path.
+// Android Chrome stays on the old path: on a real phone its AudioWorklet output latency kept changing by
+// hundreds of ms while playing (450 ms -> over 1 s), and every change moved that phone against the others.
+// `?audio=worklet` still forces the audio thread there.
+function workletPossible(c: AudioContext): boolean {
+  if(/[?&]audio=legacy\b/.test(location.search)) return false;
+  if(/Android/i.test(navigator.userAgent) && !/[?&]audio=worklet\b/.test(location.search)) return false;
+  return !!(window.isSecureContext && c.audioWorklet && typeof AudioWorkletNode !== 'undefined');
+}
+function openScript(c: AudioContext): void {
+  if(ctx !== c) return;
+  engineMode = 'script';
+  node = c.createScriptProcessor(outBufSize(), 0, 2);
+  node.onaudioprocess = audioHandler;
+  connectOutput();
+  refresh();
+}
+async function openWorklet(c: AudioContext): Promise<void> {
+  try{
+    await c.audioWorklet.addModule(workletUrl);
+    if(ctx !== c || !running) return;                  // stopped meanwhile
+    const n = new AudioWorkletNode(c, 'sb-player', {numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2]});
+    n.port.onmessage = (e: MessageEvent) => onWorkletMessage(e.data);
+    wnode = n; engineMode = 'worklet';
+    setChannels(session ? channelsFor(session.role) : []);   // the worklet's own core starts empty
+    pushCfg();
+    connectOutput();
+    if(clockTimer) clearInterval(clockTimer);
+    clockTimer = setInterval(clockTick, 100);
+    clockTick();
+    refresh();
+  }catch{
+    openScript(c);                                      // no worklet after all: the old path still plays
+  }
+}
+function outNode(): AudioNode | null { return engineMode === 'worklet' ? wnode : node; }
 // Bass protection: phone/tablet speakers cannot reproduce deep bass; driving them with it only makes them
 // distort.  A 120 Hz high-pass in front of the output removes what they cannot play anyway.
 // Never on the subwoofer: its feed IS the bass below 120 Hz (low-passed on the PC).
 function connectOutput(): void {
-  if(!ctx || !node) return;
-  try{ node.disconnect(); }catch{ /* not connected yet */ }
+  const out = outNode();
+  if(!ctx || !out) return;
+  try{ out.disconnect(); }catch{ /* not connected yet */ }
   if(hpfNode){ try{ hpfNode.disconnect(); }catch{ /* not connected */ } hpfNode = null; }
   if(hpfOn && currentRole() !== 'LFE'){
     hpfNode = ctx.createBiquadFilter();
     hpfNode.type = 'highpass'; hpfNode.frequency.value = 120; hpfNode.Q.value = 0.707;
-    node.connect(hpfNode); hpfNode.connect(ctx.destination);
-  }else node.connect(ctx.destination);
+    out.connect(hpfNode); hpfNode.connect(ctx.destination);
+  }else out.connect(ctx.destination);
 }
 function scheduleResume(): void {
   if(resumeTimer) return;
@@ -528,6 +515,7 @@ function setJoin(v: unknown): void {
 function onHello(m: Record<string, unknown>): void {
   resetClock();                // PC clock and frame counter are re-learned on every (re)connect
   hello = true; everConnected = true; retries = 0; phase = 'live';
+  httpsPort = typeof m.https_port === 'number' ? m.https_port : 0;
   duplicates = Array.isArray(m.duplicates) ? m.duplicates.filter((x): x is string => typeof x === 'string') : [];
   serverVersion = typeof m.version === 'string' ? m.version : null;
   setJoin(m.join);
@@ -600,16 +588,16 @@ function receiveSync(m: {id: number; t1: number; t2: number}): void {
   syncRef = {bound: best.rtt / 2, at: best.at};
 }
 function bufferAhead(): number | null {
-  const v = voices[0];
-  return (running && playing && v && v.head !== null) ? Math.round((latestFrame - v.head) / RATE * 1000) : null;
+  return running && playing ? coreAhead() : null;
 }
+function outBufferFrames(): number { return engineMode === 'worklet' ? 128 : node ? node.bufferSize : 0; }
 function sendStats(): void {
-  if(!hello || !voices.length) return;
+  if(!hello || !channelCount()) return;
   send({type: 'stats', rtt: offsetMs === null ? null : Math.round(bestRtt * 10) / 10,
         ahead: bufferAhead(), lat: latMs === null ? null : Math.round(latMs), glitches,
-        state: lastLabel, code: lastCode, swap: voices.length === 2 ? swapLR : null,
-        diag: {sr: ctx ? ctx.sampleRate : 0, buf: node ? node.bufferSize : 0, under: outUnderruns, fx: fxLevel(), ver: PAGE_VER,
-              ceil: ceilPct, mode: OUT_MODE}});
+        state: lastLabel, code: lastCode, swap: channelCount() === 2 ? swapLR : null,
+        diag: {sr: ctx ? ctx.sampleRate : 0, buf: outBufferFrames(), under: outUnderruns, fx: fxLevel(), ver: PAGE_VER,
+              ceil: ceilPct, mode: OUT_MODE, eng: engineMode, ...clockDiag, clk: tsOff ? 'fallback' : 'timestamp'}});
 }
 
 // ---- shared configuration pushed by the server ----
@@ -619,14 +607,16 @@ function myTrim(): number {
 }
 function showTrim(): void { trimShown = myTrim(); patch({trimShown}); }
 function applyConfig(c: Record<string, unknown>): void {
-  // The playhead normally drifts toward its target at <= 4 frames per audio block (that is for clock
-  // drift).  A deliberate change from the control panel / calibration must take effect at once, so
-  // any change of >= 5 ms to a channel this device plays makes that voice jump to the new position.
-  const jump = new Set<string>(c.snap ? voices.map(v => v.ch) : []);
+  // The playhead normally drifts toward its target at <= 0.2 % speed (that is for clock drift).  A deliberate
+  // change from the control panel / calibration must take effect at once, so any change of >= 5 ms to a
+  // channel this device plays makes that voice jump to the new position.
+  const mine = session ? channelsFor(session.role) : [];
+  const jump = new Set<string>(c.snap ? mine : []);
+  let glide = false;
   if(typeof c.delay === 'number'){
     if(Math.abs(c.delay - delayMs) >= 5){
-      if(c.glide && !c.snap) voices.forEach(v => { v.glide = true; });   // automatic reduction: drift, no jump
-      else voices.forEach(v => jump.add(v.ch));
+      if(c.glide && !c.snap) glide = true;                    // automatic reduction: drift, no jump
+      else mine.forEach(ch => jump.add(ch));
     }
     delayMs = c.delay; patch({delayMs});
   }
@@ -643,7 +633,10 @@ function applyConfig(c: Record<string, unknown>): void {
     showTrim();
   }
   if(c.source){ source = c.source as Source; patch({source}); }
-  voices.forEach(v => { if(jump.has(v.ch)) v.head = null; });
+  pushCfg();                                               // the new timing first, then the jump / glide
+  if(glide){ player.glide(); toWorklet({t: 'glide'}); }
+  const chs = mine.filter(ch => jump.has(ch));
+  if(chs.length) jumpVoices(chs);
 }
 
 // ---- control panel: the service's state, four times a second ----
@@ -722,11 +715,17 @@ function computeTips(role: Role): string[] {
     tips.push(tr(`电脑上的 StereoBridge 已更新到 ${serverVersion}，这个页面还是旧版（${APP_VERSION}）。请刷新本页面以使用新版。`,
                  `StereoBridge on the PC is now ${serverVersion} but this page is still ${APP_VERSION}. Reload this page to use the new version.`));
   if(running && role !== 'CONTROL'){
+    // A plain-http page cannot use the browser's audio thread; the https address can (one certificate warning).
+    if(engineMode === 'script' && httpsPort && !window.isSecureContext && !IS_DESKTOP_APP && location.protocol === 'http:'){
+      const url = `https://${location.hostname}:${httpsPort}/`;
+      tips.push(tr(`用 ${url} 打开本页，播放会改用浏览器的音频线程，和其他设备同步得更稳。第一次打开时浏览器会提示“不安全”，那是电脑自己生成的证书：点“高级 → 继续访问”即可。`,
+                   `Open ${url} instead: playback then runs on the browser's audio thread and stays in step with the other devices more closely. The first visit warns "not secure" - the certificate was made by your PC: tap Advanced → Proceed.`));
+    }
     if(duplicates.length)
       tips.push(tr(`另一台设备已经在播放 ${duplicates.join(' / ')}，两台会发出同样的声音。请确认每台设备选的是不同角色。`,
                    `Another device is already playing ${duplicates.join(' / ')}, so both make the same sound. Give every device a different role.`));
     // only the part beyond this page's own buffer says something about the device (e.g. Bluetooth)
-    const own = node && ctx ? node.bufferSize / ctx.sampleRate * 1000 : 0;
+    const own = ctx ? outBufferFrames() / ctx.sampleRate * 1000 : 0;
     if(latMs !== null && latMs - own > 120)
       tips.push(tr(`这台设备的音频输出延迟约 ${Math.round(latMs)} ms（连接蓝牙耳机/音箱时常见），已自动补偿，不影响其他设备同步。`,
                    `This device's audio output latency is about ${Math.round(latMs)} ms (common with Bluetooth headphones/speakers). It is compensated automatically and does not affect the other devices.`));
@@ -757,7 +756,7 @@ export function refresh(): void {
       ch: running && session ? roleShort(session.role) : '—',
       rtt: running && offsetMs !== null ? Math.round(bestRtt) + ' ms' : '—',
       buf: ahead === null ? '—' : ahead + ' ms',
-      lat: running && voices.length && latMs !== null ? Math.round(latMs) + ' ms' : '—',
+      lat: running && channelCount() && latMs !== null ? Math.round(latMs) + ' ms' : '—',
       glitch: running ? String(glitches) : '—',
     },
     tips: computeTips(currentRole()),
@@ -789,9 +788,12 @@ function cleanUp(): void {
   if(retryTimer) clearTimeout(retryTimer);
   if(resumeTimer) clearTimeout(resumeTimer);
   cancelAnimationFrame(rafId);
-  syncTimer = statsTimer = retryTimer = null; resumeTimer = 0;
+  if(clockTimer) clearInterval(clockTimer);
+  syncTimer = statsTimer = retryTimer = clockTimer = null; resumeTimer = 0;
   if(socket){ const old = socket; socket = null; old.onclose = null; old.onmessage = null; try{ old.close(1000, 'bye'); }catch{ /* already closed */ } }
   if(node){ node.onaudioprocess = null; try{ node.disconnect(); }catch{ /* ignore */ } node = null; }
+  if(wnode){ wnode.port.onmessage = null; try{ wnode.disconnect(); }catch{ /* ignore */ } wnode = null; }
+  engineMode = 'script'; wstats = null;
   if(hpfNode){ try{ hpfNode.disconnect(); }catch{ /* ignore */ } hpfNode = null; }
   releaseAudioSession();
   if(ctx){ const old = ctx; ctx = null; old.onstatechange = null; old.close().catch(() => {}); }
@@ -803,11 +805,10 @@ function cleanUp(): void {
 }
 
 export function start(): void {
-  resetAll();
   const role = selRole;
   session = {role};
-  voices = channelsFor(role).map((ch, i) => ({ch, ring: rings[i], head: null, buf: null}));
-  if(voices.length){
+  resetAll();
+  if(channelCount()){
     try{ openAudio(); }
     catch(err){ session = null; cleanUp(); showEnd('bad', tr('无法启动音频', 'Cannot start audio'), (err as Error).message); return; }
   }
@@ -816,7 +817,7 @@ export function start(): void {
   setControls(true);
   void lockScreen();
   statsTimer = setInterval(() => { refresh(); sendStats(); }, 1000);
-  if(voices.length) rafId = requestAnimationFrame(frameLoop);
+  if(channelCount()) rafId = requestAnimationFrame(frameLoop);
   openSocket();
   refresh();
 }
@@ -834,7 +835,6 @@ export function selectRole(role: Role): void {
   showTrim();
   refresh();
 }
-function jumpVoices(): void { voices.forEach(x => { x.head = null; }); }
 export function setDelay(v: number, snap: boolean): void {
   delayMs = clamp(Math.round(v / 10) * 10, 220, 1200);
   patch({delayMs});
@@ -923,7 +923,7 @@ export function setCeil(v: number): void {
 // ---- remote management (control panel -> this device) ----
 export function toast(text: string): void { patch({toast: {text, seq: ++toastSeq}}); }
 function onDeviceMsg(m: Record<string, unknown>): void {
-  if(typeof m.swap === 'boolean' && voices.length === 2){ const msg = setSwap(m.swap); pairMsg(msg); toast(tr('控制面板：', 'Control panel: ') + msg); }
+  if(typeof m.swap === 'boolean' && channelCount() === 2){ const msg = setSwap(m.swap); pairMsg(msg); toast(tr('控制面板：', 'Control panel: ') + msg); }
   if(m.identify === true) identify();
   if(typeof m.role === 'string' && isRole(m.role) && m.role !== 'CONTROL') switchRole(m.role);
 }
@@ -938,8 +938,7 @@ function switchRole(role: Role): void {
   if(syncTimer) clearInterval(syncTimer);
   syncTimer = null;
   if(retryTimer) clearTimeout(retryTimer);
-  rings[0].fill(0); rings[1].fill(0); ids.fill(0);
-  voices = channelsFor(role).map((ch, i) => ({ch, ring: rings[i], head: null, buf: null}));
+  setChannels(channelsFor(role));
   resetClock(); duplicates = []; latestFrame = 0;
   connectOutput(); mediaMetadata(role);
   phase = 'connecting'; retries = 0;
@@ -1090,14 +1089,18 @@ export function sendFx(p: Record<string, unknown>): void { send(Object.assign({t
 // `__sb.engine.voices`, `__sb.engine.ctx`, ...  Read-only except where the test has to reach in.
 export const debug = {
   RATE, ROLES, PAIRS, isPair,
-  get ctx(){ return ctx; }, get node(){ return node; }, get voices(){ return voices; }, get trims(){ return trims; },
+  get ctx(){ return ctx; }, get node(){ return node; }, get voices(){ return player.voices; }, get trims(){ return trims; },
+  get engine(){ return engineMode; }, get clock(){ return {...clockDiag, off: tsOff}; }, get wnode(){ return wnode; }, get wstats(){ return wstats; }, get wstatsAt(){ return wstatsAt; },
   get delayMs(){ return delayMs; }, get glitches(){ return glitches; }, get hpfNode(){ return hpfNode; },
   get silentEl(){ return silentEl; }, get bassRedirect(){ return bassRedirect; }, get autoBuf(){ return autoBuf; },
   get session(){ return session; }, get swapLR(){ return swapLR; }, get packets(){ return packets; },
   get ceilPct(){ return ceilPct; }, get ctl(){ return ctl; }, get ctlLevel(){ return ctlLevel; },
   get latMs(){ return latMs; }, get offsetMs(){ return offsetMs; }, get bestRtt(){ return bestRtt; }, get outUnderruns(){ return outUnderruns; },
-  get limGain(){ return limGain; }, set limGain(v: number){ limGain = v; },
+  get limGain(){ return player.limGain; }, set limGain(v: number){ player.limGain = v; },
   get processAudio(){ return audioHandler; }, set processAudio(f: (e: AudioEvent) => void){ audioHandler = f; },
-  speakerCeil, testCeiling, protectOutput, fxLevel, fxProbe,
+  speakerCeil, testCeiling, fxLevel, fxProbe,
   get fxAuto(){ return fxAuto; }, set fxAuto(v: FxLevel){ fxAuto = v; applyFx(); },
+  protectOutput(o0: Float32Array, o1: Float32Array, ceil: number, rate: number){ player.protect(o0, o1, ceil, rate); },
+  /** Worklet path: every rendered 128-frame block (output and playheads) goes to `sink` while it is set. */
+  capture(sink: typeof capSink){ capSink = sink; toWorklet({t: 'cap', on: !!sink}); },
 };

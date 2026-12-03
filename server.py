@@ -37,6 +37,8 @@ import numpy as np
 from aiohttp import WSMsgType, web
 
 import nowplaying as npx
+import local_out
+import player_sync
 import qr
 import surround as sr
 from surround import ALL_INDEX, ALL_ROLES, ROLE_INDEX, ROLES
@@ -163,13 +165,14 @@ QUEUE_PACKETS = 50
 # fewer wake-ups on the phone).  The web page already accepts any whole number of frames per packet.
 MAX_COALESCE = 10
 
-# Automatic buffer: raise after repeated underruns, and glide back down towards the value the user chose
-# once every device has played without a glitch for STABLE_S seconds.  Each 50 ms step takes the devices
-# ~25 s to glide through (0.2 % speed), so LOWER_GAP_S is just above that.  (It used to take 60 s + 45 s per
-# step: after a few raises the buffer - and the latency - practically never came back down.)
-STABLE_S = 30.0
-LOWER_STEP_MS = 50
-LOWER_GAP_S = 30.0
+# Automatic buffer: raised after repeated underruns (+BUFFER_STEP_MS) or straight to what the slowest device's
+# output latency needs - and never lowered automatically.  Every change of the buffer changes how far a media
+# player must advance its audio (A/V sync); lowering it in steps, to save a little latency, kept moving that
+# figure (and the devices against each other).  The latency is answered by advancing the player's audio
+# instead (player_sync.py); a smaller buffer can still be chosen by hand.
+LATENCY_MARGIN_MS = 120        # on top of a device's own output latency: network jitter, the PC's packet pacing
+STUCK_S = 10                   # a device that has not played for this long does not steer the shared buffer
+BUFFER_STEP_MS = 50
 SAVE_DELAY_S = 0.8              # settings are written at most this often (slider drags send ~12 msg/s)
 
 DELAY_MIN, DELAY_MAX = 220, 1200       # shared playback buffer, ms (same for every device)
@@ -200,7 +203,7 @@ REOPEN_WAIT_S = 0.3            # after the default device changed: silence for t
 # earlier (VLC: J key, 50 ms per press), which puts picture and sound back together.
 MIC_INPUT_MS = 10.0            # typical Windows shared-mode microphone latency, part of every calibration reading
 AV_EXTRA_LIMIT = 500.0         # a calibration result beyond this is not believed
-DIAG_KEYS = ("sr", "buf", "under", "fx", "ver", "ceil", "mode")
+DIAG_KEYS = ("sr", "buf", "under", "fx", "ver", "ceil", "mode", "eng", "ts", "fb", "tsage", "tslag", "clk")
 ROLE_ALIASES = {"L": "FL", "R": "FR"}  # protocol v1 clients (two-phone stereo)
 
 
@@ -219,7 +222,7 @@ class Settings:
     def __init__(self, path: Path | None = None):
         self.path = path
         self.delay_ms = 450
-        self.delay_base = 450          # the buffer the user chose; automatic raises glide back to it
+        self.delay_base = 450          # the buffer the user chose; every start begins from it
         self.auto_buffer = True
         self.gain = {r: 1.0 for r in ALL_ROLES}
         self.mute = {r: False for r in ALL_ROLES}
@@ -227,6 +230,12 @@ class Settings:
         self.master = 1.0              # master volume: multiplies every channel, keeps their balance
         self.master_mute = False
         self.bass_redirect = True      # subwoofer also plays the main channels' bass below 120 Hz
+        self.local_fc = False          # the PC itself plays the centre channel on one of its sound cards
+        self.local_fc_device = ""      # ... on this one ("" = a real sound card that is not being captured)
+        self.player_sync = True        # keep VLC's / mpv's audio advanced by the A/V figure (player_sync.py)
+        self.vlc_port = player_sync.VLC_PORT
+        self.vlc_password = ""         # VLC's web interface password (never sent to the control panels)
+        self.mpv_pipe = player_sync.MPV_PIPE
         # Measured by the microphone calibration: how much later than their nominal moment (shared buffer +
         # channel offset) the devices really sound, on average.  None until a calibration has run.  Only the
         # server sets it (see run_calibration); it is not a setting the panel can send.
@@ -239,7 +248,9 @@ class Settings:
                 "auto_buffer": self.auto_buffer,
                 "gain": dict(self.gain), "mute": dict(self.mute), "trim": dict(self.trim),
                 "master": self.master, "master_mute": self.master_mute, "bass_redirect": self.bass_redirect,
-                "av_extra_ms": self.av_extra_ms}
+                "av_extra_ms": self.av_extra_ms, "local_fc": self.local_fc, "local_fc_device": self.local_fc_device,
+                "player_sync": self.player_sync, "vlc_port": self.vlc_port, "vlc_password": self.vlc_password,
+                "mpv_pipe": self.mpv_pipe}
 
     def load(self) -> None:
         if not self.path or not self.path.exists():
@@ -311,6 +322,30 @@ class Settings:
         if isinstance(bass, bool) and bass != self.bass_redirect:
             self.bass_redirect = bass
             changed.add("bass")
+        lf = obj.get("local_fc")
+        if isinstance(lf, bool) and lf != self.local_fc:
+            self.local_fc = lf
+            changed.add("local")
+        dev = obj.get("local_fc_device")
+        if isinstance(dev, str) and len(dev) <= 200 and dev != self.local_fc_device:
+            self.local_fc_device = dev
+            changed.add("local")
+        ps = obj.get("player_sync")
+        if isinstance(ps, bool) and ps != self.player_sync:
+            self.player_sync = ps
+            changed.add("players")
+        port = _num(obj.get("vlc_port"), 1, 65535)
+        if port is not None and int(port) != self.vlc_port:
+            self.vlc_port = int(port)
+            changed.add("players")
+        pw = obj.get("vlc_password")
+        if isinstance(pw, str) and len(pw) <= 200 and pw != self.vlc_password:
+            self.vlc_password = pw
+            changed.add("players")
+        pipe = obj.get("mpv_pipe")
+        if isinstance(pipe, str) and 0 < len(pipe) <= 200 and pipe.startswith(player_sync.MPV_PIPE[:9]) and pipe != self.mpv_pipe:
+            self.mpv_pipe = pipe
+            changed.add("players")
         trims = obj.get("trim")
         if isinstance(trims, dict):
             for ch, v in trims.items():
@@ -347,6 +382,7 @@ class Peer:
     swap: bool | None = None           # stereo-pair devices: left/right swapped on the device
     diag: dict | None = None           # the page's audio output: sample rate, buffer, underruns, effects level
     last_stats: float = 0.0
+    last_playing: float = 0.0          # last stats report in which the device was playing (it reports `ahead`)
     joined: float = field(default_factory=time.monotonic)
 
     @property
@@ -430,10 +466,8 @@ class StereoBridge:
         self.declicker = sr.Declicker(len(ALL_ROLES))
         self.glitch_events: deque[tuple[float, int]] = deque()
         self.last_raise = 0.0
-        self.last_lower = 0.0
         self.last_glitch_at = 0.0
         self.auto_raises = 0
-        self.auto_lowers = 0
         self.auto_note = ""
         self.auto_note_en = ""
         self.cal: dict = {"status": "idle", "message": "", "message_en": "", "detail": None}
@@ -468,8 +502,14 @@ class StereoBridge:
         self.fx = {"lyrics": True, "flash": True, "flash_level": 0.6, "bg": "auto", "online": True}
         self.join = join_qr(join_urls or [])
         self.join_source = join_source           # () -> [url]: checked again while running (join_loop)
+        self.https_port = 0                        # the page is also served over https on this port (0: not)
         self.started_at = time.monotonic()
         self._save_handle: asyncio.TimerHandle | None = None
+        self.capture_name: str | None = None       # the device being captured (never played on: echo)
+        self.local = local_out.LocalCenter(self.local_frame, lambda: self.capture_name, self.local_changed)
+        self.local.configure(self.settings.local_fc, self.settings.local_fc_device)
+        self.av_ms: float | None = None            # the A/V figure, refreshed on the event loop for the player thread
+        self.players = player_sync.PlayerSync(lambda: self.av_ms, self.player_config)
 
     # ------------------------------------------------------------------ audio pipeline (capture thread)
     def refresh_gain_vec(self) -> None:
@@ -714,6 +754,8 @@ class StereoBridge:
             beat = self.beat_detector.process(frames, first_ms)
             if beat is not None:
                 self.loop.call_soon_threadsafe(self.publish_beat, *beat)
+        if split and self.local.active:
+            self.local.core.push(first_frame, four[:, 4].copy())
         if listening:                                        # nobody connected: nothing to pack or to send
             assert self.loop is not None
             self.loop.call_soon_threadsafe(self.publish, sr.pack_roles(four, first_frame, first_ms, listening))
@@ -756,6 +798,7 @@ class StereoBridge:
             speaker, mic = find_loopback(sc)
             native = native_channels(mic, speaker)
             print(f"[AUDIO] Capturing system output: {speaker.name} ({native} channels)", flush=True)
+            self.capture_name = speaker.name
             ident = getattr(speaker, "id", None)
             speaker_ch = getattr(speaker, "channels", None)
 
@@ -1080,6 +1123,10 @@ class StereoBridge:
                 "trims": dict(s.trim), "snap": snap, "glide": glide, "source": self.source.to_dict()}
 
     async def broadcast_config(self, snap: bool = False, glide: bool = False) -> None:
+        if glide:
+            self.local.core.glide = True
+        elif snap:
+            self.local.core.jump()
         await self.broadcast(tuple(self.clients) + tuple(self.controllers), self.config_payload(snap, glide))
 
     # ------------------------------------------------------------------ settings persistence
@@ -1127,13 +1174,28 @@ class StereoBridge:
                     "state": p.state, "code": p.code, "kind": p.kind, "swap": p.swap, "diag": p.diag,
                     "age": round(now - p.last_stats, 1) if p.last_stats else None}
                    for p in sorted(self.clients, key=lambda p: p.ident)]
+        lc = self.local
+        if lc.active:
+            devices.append({"id": 0, "role": "FC", "label": lc.device,
+                            "ip": T("本机", "this PC"), "rtt": 0, "ahead": lc.core.ahead_ms(),
+                            "latency": round(lc.latency_ms), "glitches": lc.core.glitches,
+                            "state": "", "code": "playing" if lc.playing else "buffering", "kind": "desktop",
+                            "swap": None, "diag": {"eng": "local", "gaps": lc.core.gaps}, "age": 0})
         red = self.limiter.reduction_db
-        return {"type": "state", "source": self.source.to_dict(), "settings": self.settings.to_dict(),
+        shown = self.settings.to_dict()
+        shown["vlc_password_set"] = bool(shown.pop("vlc_password"))     # control pages never see the password
+        return {"type": "state", "source": self.source.to_dict(), "settings": shown,
                 "levels": {ch: round(float(lv[i]), 3) for i, ch in enumerate(ALL_ROLES)},
                 "limit": {ch: round(float(red[i]), 1) for i, ch in enumerate(ALL_ROLES)},
                 "devices": devices, "calibration": dict(self.cal), "demo": self.demo, "av": self.av_sync(),
                 "metronome": {"on": self.metro_on, "bpm": self.metro_bpm},
-                "auto": {"raises": self.auto_raises, "lowers": self.auto_lowers, "note": self.auto_note,
+                "local": {"available": not self.demo, "on": self.settings.local_fc, "device": lc.device,
+                          "choice": self.settings.local_fc_device, "capture": self.capture_name,
+                          "outputs": [n for n in lc.outputs if n != self.capture_name],
+                          "error": lc.error, "error_en": lc.error_en},
+                "players": {"on": self.settings.player_sync, "applied_ms": self.players.applied_ms,
+                            **self.players.status},
+                "auto": {"raises": self.auto_raises, "note": self.auto_note,
                          "note_en": self.auto_note_en}}
 
     # ------------------------------------------------------------------ websocket
@@ -1160,7 +1222,7 @@ class StereoBridge:
         self.refresh_optional_roles()
         hello = {"type": "hello", "v": 2, "rate": RATE, "role": role, "channel": role,
                  "channels": peer.channels, "demo": self.demo, "config": self.config_payload(),
-                 "duplicates": duplicates, "version": APP_VERSION}
+                 "duplicates": duplicates, "version": APP_VERSION, "https_port": self.https_port}
         if peer.is_control:
             hello["join"] = self.join                 # the "scan to join" links, for the control panel
         await ws.send_json(hello)
@@ -1176,7 +1238,7 @@ class StereoBridge:
     def refresh_optional_roles(self) -> None:
         """FC / LFE are only split out of the main channels while such a device is connected, and only
         the packets that some device receives are built at all."""
-        self.listening = frozenset(p.role for p in self.clients)
+        self.listening = frozenset(p.role for p in self.clients) | ({"FC"} if self.local.active else set())
         self.fc_active = "FC" in self.listening
         lfe = "LFE" in self.listening
         if lfe and not self.lfe_active:
@@ -1200,7 +1262,7 @@ class StereoBridge:
             if clean.get("buf") != old.get("buf") or clean.get("sr") != old.get("sr"):
                 print(f"[DEVICE] {peer.ip} ({peer.label or '?'}, {peer.kind or '?'}): {peer.role} "
                       f"sample rate {clean.get('sr', '?')} Hz, output buffer {clean.get('buf', '?')}, "
-                      f"page {clean.get('ver', '?')}", flush=True)
+                      f"page {clean.get('ver', '?')}, audio {clean.get('eng', 'script')}", flush=True)
             peer.diag = clean
         g = _num(obj.get("glitches"), 0, 1e9)
         now = time.monotonic()
@@ -1211,14 +1273,56 @@ class StereoBridge:
                 self.glitch_events.append((now, g - peer.glitches))
                 self.last_glitch_at = now
             peer.glitches = g
+        # after the glitches: a device coming back from a long stall reports them all at once, and those
+        # belong to the stall (its own problem), not to the network
+        if peer.ahead is not None:                     # the page only reports `ahead` while it is playing
+            peer.last_playing = now
         peer.last_stats = now
+
+    def local_frame(self, heard_ms: float) -> float | None:
+        """The PC's own centre (local thread): the source frame that must sound at PC time heard_ms - the
+        same moment every device plays it at (shared buffer + the centre's offset)."""
+        off = self.clock.offset
+        if off is None:
+            return None
+        target = max(60, self.settings.delay_ms + self.settings.trim.get("FC", 0))
+        return (heard_ms - target - off) * RATE / 1000.0
+
+    def local_changed(self) -> None:
+        """The PC's own centre started or stopped (local thread): build the centre column for it or not."""
+        if self.loop is not None and not self.loop.is_closed():
+            self.loop.call_soon_threadsafe(self.refresh_optional_roles)
 
     def counts_glitches(self, peer: Peer, now: float) -> bool:
         """Do this device's new glitches say something about the network (and so about the shared buffer)?
         Not in its first JOIN_GRACE_S (clock sync still converging, playhead settling), and not while or
-        just after the PC's own stream was interrupted (the device simply had no audio to play)."""
-        return (now - peer.joined >= JOIN_GRACE_S and not self.stream_down
-                and now >= self.glitch_quiet_until)
+        just after the PC's own stream was interrupted (the device simply had no audio to play), and not
+        from a device that has not played at all for STUCK_S: one that misses audio in every block has a
+        problem of its own (e.g. a wrong audio clock) that no shared buffer can fix - counting it would only
+        push everybody's delay up to the maximum."""
+        if now - peer.joined < JOIN_GRACE_S or self.stream_down or now < self.glitch_quiet_until:
+            return False
+        return now - peer.last_playing < STUCK_S or self.too_small_for(peer)
+
+    def too_small_for(self, peer: Peer) -> bool:
+        """Is the shared buffer shorter than this device's own output latency needs?"""
+        return (peer.latency is not None
+                and peer.latency + self.capture_lag_ms + LATENCY_MARGIN_MS >= self.settings.delay_ms)
+
+    def latency_need(self, now: float) -> int:
+        """The smallest shared buffer every device can play with.  A sample captured at t must be on the
+        device by t + delay - its output latency (the time from "due" to "heard", which the page measures),
+        after the PC's capture pipeline and the network: so delay >= latency + capture + margin.  A device
+        whose latency is larger can never play, however long it waits - raising step by step on its
+        dropouts took minutes (and with a Bluetooth speaker or a large Android output buffer that is
+        several hundred ms)."""
+        lats = [p.latency for p in self.clients if p.latency is not None and now - p.last_stats < 5.0]
+        if self.local.active:
+            lats.append(self.local.latency_ms)
+        if not lats:
+            return 0
+        need = max(lats) + self.capture_lag_ms + LATENCY_MARGIN_MS
+        return min(DELAY_MAX, int(math.ceil(need / BUFFER_STEP_MS) * BUFFER_STEP_MS))
 
     async def handle_set(self, obj: dict) -> None:
         changed = self.settings.apply(obj)
@@ -1226,6 +1330,10 @@ class StereoBridge:
             return
         self.schedule_save()
         self.refresh_gain_vec()
+        if "local" in changed:
+            self.local.configure(self.settings.local_fc, self.settings.local_fc_device)
+        if "players" in changed:
+            self.players.wake.set()
         if changed & {"delay", "trim", "bass"}:
             await self.broadcast_config()
 
@@ -1345,18 +1453,30 @@ class StereoBridge:
         """Adapt the shared buffer to the network. Returns True if it changed.
 
         The buffer is global (all devices share it), because every device must keep the same
-        delay for the channels to stay in sync.  Repeated underruns raise it quickly (+50 ms).
-        Once every device has played STABLE_S seconds without a glitch it glides back down in
-        50 ms steps, never below the value the user chose; devices drift to the lower delay at an
-        inaudible 0.2 % rate instead of jumping (config "glide").
+        delay for the channels to stay in sync.  Repeated underruns raise it quickly (+50 ms); a device
+        whose output latency is longer goes straight to what it needs.  It is never lowered here: a steady
+        buffer is a steady A/V advance for the media player (see the module notes at BUFFER_STEP_MS).
         """
         now = time.monotonic() if now is None else now
         while self.glitch_events and now - self.glitch_events[0][0] > 5.0:
             self.glitch_events.popleft()
         recent = sum(n for _, n in self.glitch_events)
         s = self.settings
+        need = self.latency_need(now) if s.auto_buffer else 0
+        if s.auto_buffer and s.delay_ms < need:
+            # a device's own output latency is longer than the buffer: straight to what it needs
+            s.delay_ms = need
+            self.last_raise = now
+            self.auto_raises += 1
+            self.auto_note = f"有设备的输出延迟较大，已自动把共享缓冲提高到 {s.delay_ms} ms"
+            self.auto_note_en = f"A device has a long output latency: the shared buffer was raised to {s.delay_ms} ms"
+            self.glitch_events.clear()
+            self.schedule_save()
+            await self.broadcast_config()
+            print(f"[AUTO] {T(self.auto_note, self.auto_note_en)}", flush=True)
+            return True
         if (s.auto_buffer and recent >= 3 and now - self.last_raise > 8.0 and s.delay_ms < DELAY_MAX):
-            s.delay_ms = min(DELAY_MAX, s.delay_ms + 50)
+            s.delay_ms = min(DELAY_MAX, s.delay_ms + BUFFER_STEP_MS)
             self.last_raise = now
             self.auto_raises += 1
             self.auto_note = f"检测到卡顿，已自动把共享缓冲提高到 {s.delay_ms} ms"
@@ -1366,26 +1486,17 @@ class StereoBridge:
             await self.broadcast_config()
             print(f"[AUTO] {T(self.auto_note, self.auto_note_en)}", flush=True)
             return True
-        if (s.auto_buffer and s.delay_ms > s.delay_base and self.clients and not recent
-                and now - self.last_glitch_at > STABLE_S and now - self.last_raise > STABLE_S
-                and now - self.last_lower > LOWER_GAP_S):
-            s.delay_ms = max(s.delay_base, s.delay_ms - LOWER_STEP_MS)
-            self.last_lower = now
-            self.auto_lowers += 1
-            self.auto_note = (f"网络已稳定，共享缓冲正在平滑降回 {s.delay_ms} ms"
-                              f"（你设定的是 {s.delay_base} ms）")
-            self.auto_note_en = (f"The network is stable: the shared buffer is gliding back to {s.delay_ms} ms "
-                                 f"(you chose {s.delay_base} ms)")
-            self.schedule_save()
-            await self.broadcast_config(glide=True)
-            print(f"[AUTO] {T(self.auto_note, self.auto_note_en)}", flush=True)
-            return True
         return False
 
     async def auto_buffer_loop(self) -> None:
         while True:
             await asyncio.sleep(1.0)
             await self.auto_buffer_tick()
+            self.av_ms = self.av_sync()["ms"] if self.clients or self.local.active else None
+
+    def player_config(self) -> tuple[bool, int, str, str]:
+        s = self.settings
+        return s.player_sync, s.vlc_port, s.vlc_password, s.mpv_pipe
 
     async def join_loop(self) -> None:
         """The PC's addresses change while it runs: the hotspot is turned on after the service started, the
@@ -1412,7 +1523,7 @@ class StereoBridge:
 
     # ------------------------------------------------------------------ microphone calibration
     def present_channels(self) -> list[str]:
-        roles = {p.role for p in self.clients}
+        roles = {p.role for p in self.clients} | ({"FC"} if self.local.active else set())
         return [ch for ch in ALL_ROLES if any(ch in _channel_set(r) for r in roles)]
 
     def start_calibration(self) -> None:
@@ -1525,7 +1636,7 @@ class StereoBridge:
                                   "renderer": self.renderer.describe(),
                                   "uptime_s": round(time.monotonic() - self.started_at),
                                   "delay_ms": self.settings.delay_ms, "av_sync_ms": self.av_sync()["ms"],
-                                  "auto": {"raises": self.auto_raises, "lowers": self.auto_lowers},
+                                  "auto": {"raises": self.auto_raises},
                                   "devices": [{"role": p.role, "state": p.state, "rtt": p.rtt,
                                                "latency": p.latency, "glitches": p.glitches}
                                               for p in sorted(self.clients, key=lambda p: p.ident)]})
@@ -1539,6 +1650,9 @@ class StereoBridge:
             target = self.generator4 if self.demo_kind == "quad" else self.generator
         self.capture_thread = threading.Thread(target=target, daemon=True, name="AudioCapture")
         self.capture_thread.start()
+        if not self.demo:
+            self.local.start()
+            self.players.start()
         self.tasks += [asyncio.create_task(self.auto_buffer_loop()), asyncio.create_task(self.state_loop()),
                        asyncio.create_task(self.nowplaying_loop())]
         if self.join_source is not None:
@@ -1556,6 +1670,8 @@ class StereoBridge:
             await peer.ws.close()
         if self.capture_thread:
             await asyncio.to_thread(self.capture_thread.join, 1.5)
+        await asyncio.to_thread(self.local.close)
+        await asyncio.to_thread(self.players.close)
 
     def make_app(self) -> web.Application:
         app = web.Application()
@@ -1841,12 +1957,60 @@ def ip_rank(ip: str) -> tuple[int, str]:
     return (4, ip)
 
 
-def join_urls(host: str, port: int) -> list[str]:
-    """Links a phone can open directly."""
+def join_urls(host: str, port: int, https_port: int | None = None) -> list[str]:
+    """Links a phone can open directly: the https page when it is served (the browser's audio thread is
+    only available there), otherwise the plain http one."""
     if host in ("127.0.0.1", "localhost", "::1"):
         return []
     ips = private_ips() if host in ("0.0.0.0", "") else [host]
+    if https_port:
+        return [f"https://{ip}:{https_port}/" for ip in ips]
     return [f"http://{ip}:{port}/" for ip in ips]
+
+
+def https_context(host: str, persist: bool):
+    """TLS context for the https page, with a self-signed certificate for this PC's addresses (made on first
+    use, see tls.py).  None, with a note on the console, when that fails: the http page still works."""
+    import tempfile
+    import tls
+    folder = APP_DIR if persist else Path(tempfile.mkdtemp(prefix="stereobridge-"))
+    ips = sorted(set(private_ips() + ["127.0.0.1"])) if host in ("0.0.0.0", "") else [host]
+    ips = [ip for ip in ips if _is_ip(ip)]
+    try:
+        cert, key = tls.ensure_certificate(folder, ips)
+        return tls.server_context(cert, key)
+    except Exception as exc:                            # noqa: BLE001 - https is an extra, not a requirement
+        print(T(f"[WARN] 无法启用 https（{exc}），只提供 http 页面。",
+                f"[WARN] Could not enable https ({exc}); only the http page is served."), flush=True)
+        return None
+
+
+def _is_ip(text: str) -> bool:
+    try:
+        ipaddress.ip_address(text)
+        return True
+    except ValueError:
+        return False
+
+
+def serve(app: web.Application, host: str, port: int, https_port: int, ssl_ctx) -> None:
+    """The page and websocket on http (`port`) and, with a certificate, on https (`https_port`) too."""
+    async def go() -> None:
+        runner = web.AppRunner(app)
+        await runner.setup()
+        try:
+            await web.TCPSite(runner, host, port).start()
+            if ssl_ctx is not None:
+                try:
+                    await web.TCPSite(runner, host, https_port, ssl_context=ssl_ctx).start()
+                except OSError as exc:
+                    print(T(f"[WARN] https 端口 {https_port} 无法使用（{exc}），只提供 http 页面。",
+                            f"[WARN] https port {https_port} is not available ({exc}); only http is served."),
+                          flush=True)
+            await asyncio.Event().wait()
+        finally:
+            await runner.cleanup()
+    asyncio.run(go())
 
 
 def print_join_qr(url: str) -> None:
@@ -1877,6 +2041,9 @@ def main():
     parser.add_argument("--play-test", action="store_true",
                         help="Play a per-channel test through the Windows default output and exit")
     parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--https-port", type=int, default=8766,
+                        help="Also serve the page over https on this port (self-signed certificate; the phones' "
+                             "browsers then play on their audio thread). 0 = http only")
     parser.add_argument("--host", default="0.0.0.0", help="Listen on all interfaces by default")
     parser.add_argument("--no-center-mix", action="store_true",
                         help="5.1/7.1: do not fold the centre channel into FL/FR")
@@ -1901,10 +2068,14 @@ def main():
     demo = args.demo or args.demo4
     renderer = sr.ChannelBedRenderer(center_mix=not args.no_center_mix, lfe_mix=args.lfe_mix,
                                      fold_side=not args.no_side_fold)
-    links = join_urls(args.host, args.port)
+    ssl_ctx = https_context(args.host, not args.no_persist) if args.https_port else None
+    https_port = args.https_port if ssl_ctx is not None else 0
+    links = join_urls(args.host, args.port, https_port)
     bridge = StereoBridge(demo, "quad" if args.demo4 else "stereo",
                           None if args.no_persist else SETTINGS_FILE, renderer, join_urls=links,
-                          join_source=(lambda: join_urls(args.host, args.port)) if args.host in ("0.0.0.0", "") else None)
+                          join_source=(lambda: join_urls(args.host, args.port, https_port))
+                          if args.host in ("0.0.0.0", "") else None)
+    bridge.https_port = https_port
     print(f"\n========== StereoBridge {APP_VERSION} ==========")
     print(T("无需配对码：连上这台电脑的热点，打开下面的地址即可。",
             "No pairing code: join this PC's hotspot and open the address below."))
@@ -1914,8 +2085,16 @@ def main():
                 "Listening on this PC only. For phones, specify a trusted interface with --host."))
     elif args.host == "0.0.0.0":
         print(T(f"电脑: http://127.0.0.1:{args.port}", f"PC: http://127.0.0.1:{args.port}"))
-        for url in links:
-            print(T(f"手机: {url}", f"Phone: {url}"))
+        for ip in private_ips():
+            print(T(f"手机: http://{ip}:{args.port}", f"Phone: http://{ip}:{args.port}"))
+            if https_port:
+                print(T(f"手机（推荐，同步更稳）: https://{ip}:{https_port}",
+                        f"Phone (recommended, steadier sync): https://{ip}:{https_port}"))
+        if https_port:
+            print(T("https 页面第一次打开时浏览器会提示“不安全/不是私密连接”：这是本机自己生成的证书，"
+                    "点“高级 → 继续访问”即可，每台设备只需一次。",
+                    "The https page warns once per device (\"not private\"): the certificate was made by this PC. "
+                    "Tap Advanced -> Proceed."))
     else:
         # Bound to one interface only: 127.0.0.1 would NOT work, the PC's browser must use this address too.
         print(T(f"电脑和手机: http://{args.host}:{args.port}", f"PC and phones: http://{args.host}:{args.port}"))
@@ -1930,7 +2109,7 @@ def main():
         print(T("捕获 Windows 系统声音（全部原生声道；立体声不会被伪造成环绕声）",
                 "Windows system-output capture mode (all native channels; stereo is never faked into surround)"))
     print(T("请保持这个窗口打开。按 Ctrl+C 停止。\n", "Keep this window open. Ctrl+C to stop.\n"), flush=True)
-    web.run_app(bridge.make_app(), host=args.host, port=args.port, print=None)
+    serve(bridge.make_app(), args.host, args.port, https_port, ssl_ctx)
 
 
 def run() -> None:

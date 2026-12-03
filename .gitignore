@@ -2,6 +2,7 @@
 # pairing code and control-panel settings (volumes, trims, buffer) of this PC
 stereobridge-pin.txt
 stereobridge-settings.json
+stereobridge-cert.json
 *.json.tmp
 # secrets: environment files, private keys and code-signing certificates
 .env

@@ -207,6 +207,55 @@ def test_warm_up_and_stream_interruptions_do_not_raise_the_buffer():
     run(go())
 
 
+def test_a_device_that_never_plays_does_not_push_everybodys_buffer_up():
+    """A phone with a broken audio clock misses audio in every block, however big the buffer: it must not
+    drive the shared buffer to the maximum (real case: an Android phone took it from 220 to 1170 ms)."""
+    async def go():
+        b = make()
+        a, _ = await connect(b, "10.0.9.2", "FL")
+        a.say(type="stats", rtt=3, ahead=None, glitches=0, state="x", code="buffering")
+        await asyncio.sleep(0.02)
+        peer = next(iter(b.clients))
+        peer.joined -= srv.JOIN_GRACE_S
+        for g in (400, 800, 1200):
+            a.say(type="stats", rtt=3, ahead=None, glitches=g, state="x", code="buffering")
+            await asyncio.sleep(0.02)
+        assert not b.glitch_events and not await b.auto_buffer_tick(time.monotonic())
+        a.say(type="stats", rtt=3, ahead=300, glitches=1205, state="x", code="playing")   # back: the stall's
+        await asyncio.sleep(0.02)                                                           # glitches do not count
+        assert not b.glitch_events
+        a.say(type="stats", rtt=3, ahead=300, glitches=1205, state="x", code="playing")
+        await asyncio.sleep(0.02)
+        a.say(type="stats", rtt=3, ahead=None, glitches=1210, state="x", code="buffering")
+        await asyncio.sleep(0.02)
+        assert await b.auto_buffer_tick(time.monotonic()) and b.settings.delay_ms == 500
+    run(go())
+
+
+def test_buffer_covers_the_slowest_devices_output_latency_at_once():
+    """An Android phone that hears its audio 516 ms after it is due cannot play from a 220 ms buffer, however
+    long it waits: the buffer goes straight to what it needs."""
+    async def go():
+        b = make()
+        s = b.settings
+        s.delay_ms = s.delay_base = 220
+        a, _ = await connect(b, "10.0.9.3", "FL")
+        c, _ = await connect(b, "10.0.9.4", "FR")
+        a.say(type="stats", rtt=3, ahead=None, lat=516, glitches=0, state="x", code="buffering")
+        c.say(type="stats", rtt=3, ahead=200, lat=5, glitches=0, state="x", code="playing")
+        await asyncio.sleep(0.02)
+        now = time.monotonic()
+        assert await b.auto_buffer_tick(now) and s.delay_ms == 650               # 516 + 120 -> 650
+        for p in b.clients:
+            p.joined -= 1000
+        b.last_glitch_at = now - 1000
+        far = now + 10000
+        for p in b.clients:
+            p.last_stats = far
+        assert not await b.auto_buffer_tick(far) and s.delay_ms == 650            # stays where it is
+    run(go())
+
+
 # ----------------------------------------------------------------------------- A/V sync figure
 def test_av_sync_is_buffer_plus_offsets_plus_capture_until_calibrated():
     async def go():
@@ -247,3 +296,5 @@ def test_calibration_measures_the_devices_real_extra_delay_for_av_sync(tmp_path)
         again = srv.Settings(tmp_path / "s.json")                           # remembered across restarts
         assert again.av_extra_ms == b.settings.av_extra_ms
     run(go())
+
+
