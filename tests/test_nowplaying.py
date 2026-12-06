@@ -31,8 +31,10 @@ class FakeLrclib:
     def __init__(self, songs):
         self.songs, self.asked = songs, []
 
-    def get(self, url, params=None):
+    def get(self, url, params=None, headers=None):
         self.asked.append((url.rsplit("/", 1)[-1], dict(params or {})))
+        if not url.startswith(npx.LRCLIB):                  # the other lyrics sites: nothing there
+            return _Reply(404, {})
         if url.endswith("/get"):
             hit = [s for s in self.songs if s["trackName"] == params.get("track_name")
                    and s["artistName"] == params.get("artist_name")]
@@ -66,6 +68,60 @@ def test_lyrics_are_found_by_title_and_length_when_the_artist_is_named_different
     # no version of that length (or no length known): nothing, rather than another song of the same name
     assert run(npx.fetch_lyrics(FakeLrclib(songs), "咏春", "Seven combination", 300.0)) is None
     assert run(npx.fetch_lyrics(FakeLrclib(songs), "咏春", "Seven combination", None)) is None
+
+
+class FakeStores:
+    """NetEase, QQ Music and Kugou answering searches and lyrics from fixed tables; LRCLIB has nothing."""
+
+    def __init__(self, netease=(), qq=(), lyrics=None):
+        self.netease, self.qq, self.lyrics, self.asked = list(netease), list(qq), lyrics or {}, []
+
+    def get(self, url, params=None, headers=None):
+        params = dict(params or {})
+        self.asked.append(url)
+        if url.startswith(npx.NETEASE + "/cloudsearch"):
+            return _Reply(200, {"result": {"songs": [dict(id=i, name=n, ar=[{"name": a}], dt=int(sec * 1000))
+                                                     for i, n, a, sec in self.netease]}})
+        if url.startswith(npx.NETEASE + "/song/lyric"):
+            return _Reply(200, {"lrc": {"lyric": self.lyrics.get(params["id"], "")}})
+        if url.startswith(npx.QQ + "/soso"):
+            return _Reply(200, {"data": {"song": {"list": [dict(songmid=i, songname=n, singer=[{"name": a}], interval=sec)
+                                                           for i, n, a, sec in self.qq]}}})
+        if url.startswith(npx.QQ + "/lyric"):
+            return _Reply(200, {"lyric": self.lyrics.get(params["songmid"], "")})
+        if url.startswith(npx.LRCLIB):
+            return _Reply(200, [] if url.endswith("/search") else {})
+        return _Reply(404, {})
+
+
+LRC = "[00:01.00]第一句\n[00:05.00]第二句\n[00:09.00]第三句\n[00:13.00]第四句"
+
+
+def test_lyrics_lrclib_lacks_are_found_on_the_chinese_stores_by_title_and_length():
+    # Apple Music: "静音恋人 (两颗缠绕的心)" by "Li Yue"; the stores: 礼越, a sped-up cut and another singer's song
+    songs = [(1, "静音恋人 (1.2x)", "礼越", 172.2), (2, "静音恋人 (两颗缠绕的心版)", "流云", 114.3),
+             (3, "静音恋人", "邹沛沛", 210.2), (4, "静音恋人 (两颗缠绕的心)", "礼越", 206.6)]
+    site = FakeStores(netease=songs, lyrics={"1": LRC.replace("第", "快"), "3": LRC.replace("第", "邹"), "4": LRC})
+    lines = run(npx.find_lyrics(site, "静音恋人 (两颗缠绕的心)", "Li Yue", 206.0))
+    assert lines == [(1000, "第一句"), (5000, "第二句"), (9000, "第三句"), (13000, "第四句")]
+    assert not any("/song/lyric" in u for u in site.asked[:-1])         # straight to the right one
+    # nothing of that length: nothing, rather than another version of the song
+    assert run(npx.find_lyrics(FakeStores(netease=songs[:3], lyrics={"1": LRC, "3": LRC}), "静音恋人", "Li Yue", 190.0)) is None
+
+
+def test_lyrics_fall_through_to_qq_music_and_skip_instrumental_notices():
+    site = FakeStores(netease=[(7, "晴天", "周杰伦", 269.0)], qq=[("m1", "晴天", "周杰伦", 269)],
+                      lyrics={"7": "[00:00.00]纯音乐，请欣赏\n[00:01.00]作曲 : 周杰伦\n[00:02.00]编曲 : x\n[00:03.00]y", "m1": LRC})
+    assert run(npx.find_lyrics(site, "晴天", "Jay Chou", 269.4))[0] == (1000, "第一句")
+    # no length known: the artist has to be the same
+    assert run(npx.find_lyrics(FakeStores(qq=[("m1", "晴天", "周杰伦", 269)], lyrics={"m1": LRC}), "晴天", "Jay Chou", None)) is None
+    assert run(npx.find_lyrics(FakeStores(qq=[("m1", "晴天", "周杰伦", 269)], lyrics={"m1": LRC}), "晴天", "周杰伦", None))
+
+
+def test_names_are_compared_without_brackets_widths_or_case():
+    assert npx._base("静音恋人（两颗缠绕的心）") == npx._base("静音恋人 - Live") == "静音恋人"
+    assert npx._norm("Ｈｅｌｌｏ， World!") == "helloworld"
+    assert npx._pick([(1, "Hello (Remix)", ["X"], 200), (2, "hello", ["X"], 201)], "Hello", "Y", 200.5) == [2, 1]
 
 
 def test_track_position_runs_only_while_playing():
@@ -121,7 +177,7 @@ def test_nowplaying_reaches_devices_and_panels_and_changes_are_broadcast():
         async def lookup(session, title, artist, duration):
             found.append((title, artist, duration))
             return [(0, "one"), (2000, "two")]
-        real, npx.fetch_lyrics = npx.fetch_lyrics, lookup
+        real, npx.find_lyrics = npx.find_lyrics, lookup
         try:
             dev, _ = await connect(b, "10.0.50.1", "FL")
             ctl, _ = await connect(b, "10.0.50.2", "CONTROL")
@@ -148,7 +204,7 @@ def test_nowplaying_reaches_devices_and_panels_and_changes_are_broadcast():
             await b.nowplaying_tick()
             assert len(found) == 1 and b.lyrics_status == "found"
         finally:
-            npx.fetch_lyrics = real
+            npx.find_lyrics = real
     run(go())
 
 

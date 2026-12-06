@@ -2,7 +2,8 @@
 
 - MediaWatcher reads Windows' media session (the "now playing" overlay of the volume flyout: Apple Music,
   Spotify, QQ Music, browsers, ...): title, artist, playback position and the cover art.
-- fetch_lyrics looks the song up on LRCLIB (https://lrclib.net, free, no account) for time-stamped lyrics.
+- find_lyrics looks the song up for time-stamped lyrics: on LRCLIB (https://lrclib.net, free, no account),
+  then, for what LRCLIB does not have synced (many Chinese songs), on NetEase Cloud Music, QQ Music and Kugou.
 - BeatDetector finds the strong beats in the captured sound, for the devices' flash effect.
 
 Times are on the bridge's audio clock (milliseconds), the same timeline as the audio packets' timestamps,
@@ -11,10 +12,13 @@ so each device can show a lyric line or a flash exactly when its own speaker pla
 from __future__ import annotations
 
 import asyncio
+import base64
 import datetime as dt
 import hashlib
+import html
 import re
 import sys
+import unicodedata
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -107,6 +111,170 @@ async def fetch_lyrics(session, title: str, artist: str, duration_s: float | Non
         if off <= 3 and (best is None or off < best[0]):
             best = (off, d["syncedLyrics"])
     return parse_lrc(best[1]) if best else None
+
+
+async def find_lyrics(session, title: str, artist: str, duration_s: float | None) -> list[tuple[int, str]] | None:
+    """Synced lyrics from LRCLIB, else from NetEase Cloud Music, QQ Music or Kugou, or None.
+
+    LRCLIB is thin on Chinese songs (often only plain, unsynced lyrics) and the Chinese stores have them.  The
+    player and the store may name the artist differently (Apple Music "Li Yue", the stores 礼越), so a store's
+    song counts when its title is the same and its length too (see _pick)."""
+    lines = await fetch_lyrics(session, title, artist, duration_s)
+    for source in (_netease, _qq, _kugou):
+        if lines:
+            break
+        lines = await source(session, title, artist, duration_s)
+    return lines or None
+
+
+NETEASE = "https://music.163.com/api"
+QQ = "https://c.y.qq.com"
+KUGOU_SEARCH = "http://mobilecdn.kugou.com/api/v3/search/song"      # (no https for this one)
+KUGOU_LYRICS = "https://lyrics.kugou.com"
+BROWSER_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
+_BRACKETS = re.compile(r"\s*[(\[【][^)\]】]*[)\]】]")
+
+
+def _norm(s: str) -> str:
+    """For comparing names: full-width forms folded, lower case, no spaces or punctuation."""
+    return re.sub(r"[\W_]+", "", unicodedata.normalize("NFKC", s or "").lower())
+
+
+def _base(s: str) -> str:
+    """The name without what follows it in brackets or after " - " ("静音恋人 (两颗缠绕的心)" -> 静音恋人)."""
+    t = re.sub(r"\s+-\s+.*$", "", _BRACKETS.sub("", unicodedata.normalize("NFKC", s or "")))
+    return _norm(t) or _norm(s)
+
+
+def _pick(cands: list, title: str, artist: str, duration_s: float | None) -> list:
+    """cands: [(key, name, [artists], seconds or None)] from a store's search -> the keys of the songs that are
+    this one, best first.  The name must be the same (or the same without its bracketed part).  The length must
+    be within 3 s (5 s when the artist is the same too); without lengths to compare, only the same artist will do.
+    Other versions ("1.2x", a live cut, a cover) are told apart by their length."""
+    want, want_base, who = _norm(title), _base(title), _norm(artist)
+    scored = []
+    for key, name, artists, secs in cands:
+        same = 2 if _norm(name) == want else 1 if _base(name) == want_base else 0
+        if not same or key in (None, ""):
+            continue
+        by = any(n and who and (n in who or who in n) for n in map(_norm, artists))
+        if duration_s and secs:
+            off = abs(float(secs) - duration_s)
+            if off > (5 if by else 3):
+                continue
+        elif by:
+            off = 0.0
+        else:
+            continue
+        scored.append((same * 10 + by * 5 - off, key))
+    return [k for _, k in sorted(scored, key=lambda x: -x[0])]
+
+
+def _usable(text: str) -> list[tuple[int, str]] | None:
+    """Lyrics worth showing: time-stamped, and not just a "pure music, enjoy" notice."""
+    lines = parse_lrc(text)
+    words = [w for _, w in lines if w]
+    if len({ms for ms, _ in lines}) < 3 or len(words) < 3 or any("纯音乐" in w for w in words[:8]):
+        return None
+    return lines
+
+
+async def _json(session, url: str, params: dict, headers: dict):
+    import aiohttp
+    try:
+        async with session.get(url, params=params, headers=headers) as r:
+            if r.status != 200:
+                return None
+            return await r.json(content_type=None)
+    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+        return None
+
+
+def _keywords(title: str, artist: str) -> list[str]:
+    """What to search a store for: the title alone first (the artist may be spelt in another script), then with it."""
+    t = _clean_title(title)
+    return [t] + ([f"{t} {artist}"] if artist.strip() else [])
+
+
+async def _from_store(session, title, artist, duration_s, search, lyric) -> list[tuple[int, str]] | None:
+    """Search a store (search(keyword) -> cands as for _pick) and fetch the lyrics of the best two matches."""
+    tried = set()
+    for kw in _keywords(title, artist):
+        for key in _pick(await search(kw), title, artist, duration_s)[:2]:
+            if key in tried:
+                continue
+            tried.add(key)
+            lines = _usable(await lyric(key) or "")
+            if lines:
+                return lines
+    return None
+
+
+def _d(obj, *path):
+    """obj[path[0]][path[1]]..., or None where something is missing or not a dict."""
+    for p in path:
+        obj = obj.get(p) if isinstance(obj, dict) else None
+    return obj
+
+
+async def _netease(session, title, artist, duration_s):
+    h = {"User-Agent": BROWSER_UA, "Referer": "https://music.163.com/"}
+
+    async def search(kw):
+        songs = _d(await _json(session, f"{NETEASE}/cloudsearch/pc", {"s": kw, "type": "1", "limit": "20", "offset": "0"}, h),
+                   "result", "songs")
+        return [(s.get("id"), s.get("name") or "", [a.get("name") or "" for a in s.get("ar") or []],
+                 (s.get("dt") or 0) / 1000 or None) for s in songs or [] if isinstance(s, dict)]
+
+    async def lyric(sid):
+        return _d(await _json(session, f"{NETEASE}/song/lyric", {"id": str(sid), "lv": "1"}, h), "lrc", "lyric")
+
+    return await _from_store(session, title, artist, duration_s, search, lyric)
+
+
+async def _qq(session, title, artist, duration_s):
+    h = {"User-Agent": BROWSER_UA, "Referer": "https://y.qq.com/"}
+
+    async def search(kw):
+        songs = _d(await _json(session, f"{QQ}/soso/fcgi-bin/client_search_cp", {"w": kw, "format": "json", "p": "1", "n": "20"}, h),
+                   "data", "song", "list")
+        return [(s.get("songmid"), s.get("songname") or "", [a.get("name") or "" for a in s.get("singer") or []],
+                 s.get("interval") or None) for s in songs or [] if isinstance(s, dict)]
+
+    async def lyric(mid):
+        d = await _json(session, f"{QQ}/lyric/fcgi-bin/fcg_query_lyric_new.fcg", {"songmid": mid, "format": "json", "nobase64": "1"}, h)
+        return html.unescape(d["lyric"]) if isinstance(d, dict) and isinstance(d.get("lyric"), str) else None
+
+    return await _from_store(session, title, artist, duration_s, search, lyric)
+
+
+async def _kugou(session, title, artist, duration_s):
+    h = {"User-Agent": BROWSER_UA}
+    secs: dict[str, float] = {}
+
+    async def search(kw):
+        songs = _d(await _json(session, KUGOU_SEARCH, {"keyword": kw, "page": "1", "pagesize": "20", "format": "json"}, h),
+                   "data", "info")
+        out = []
+        for s in songs or []:
+            if isinstance(s, dict) and s.get("hash"):
+                secs[s["hash"]] = s.get("duration") or 0
+                out.append((s["hash"], s.get("songname") or "", re.split(r"[、,&/]", s.get("singername") or ""), s.get("duration") or None))
+        return out
+
+    async def lyric(hsh):
+        found = _d(await _json(session, f"{KUGOU_LYRICS}/search", {"ver": "1", "man": "yes", "client": "pc", "hash": hsh,
+                                                                   "duration": str(int(secs.get(hsh, 0) * 1000))}, h), "candidates")
+        if not found or not isinstance(found[0], dict):
+            return None
+        d = await _json(session, f"{KUGOU_LYRICS}/download", {"ver": "1", "client": "pc", "id": str(found[0].get("id")),
+                                                              "accesskey": str(found[0].get("accesskey")), "fmt": "lrc", "charset": "utf8"}, h)
+        try:
+            return base64.b64decode(d["content"]).decode("utf-8", "replace")
+        except (TypeError, KeyError, ValueError):
+            return None
+
+    return await _from_store(session, title, artist, duration_s, search, lyric)
 
 
 # ---------------------------------------------------------------------------------------------- media session

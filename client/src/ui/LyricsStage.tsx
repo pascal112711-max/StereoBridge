@@ -284,7 +284,7 @@ export function NowPlayingCard() {
       </div>
       {mode === 'auto' && fromCover && <p className="hint">{tr('从封面取的颜色见上方预览。', 'The colours taken from the cover are shown in the preview above.')}</p>}
       <label className="sw-row"><span className="sw-text">{tr('在线查找歌词', 'Look up lyrics online')}
-        <span className="sw-state">{tr('会把歌名和歌手发给 lrclib.net 查询', 'Sends the title and artist to lrclib.net')}</span></span>
+        <span className="sw-state">{tr('会把歌名和歌手发给 lrclib.net，查不到时再发给网易云音乐、QQ 音乐和酷狗', 'Sends the title and artist to lrclib.net, and when it has nothing, to NetEase Cloud Music, QQ Music and Kugou')}</span></span>
         <Switch id="fxOnline" checked={fx.online} remote onChange={(v) => sendFx({online: v})} /></label>
     </div>
   );

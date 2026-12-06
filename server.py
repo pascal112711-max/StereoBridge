@@ -641,7 +641,7 @@ class StereoBridge:
             self.http = aiohttp.ClientSession(headers={"User-Agent": npx.USER_AGENT},
                                               timeout=aiohttp.ClientTimeout(total=8))
         try:
-            lines = await npx.fetch_lyrics(self.http, t.title, t.artist,
+            lines = await npx.find_lyrics(self.http, t.title, t.artist,
                                            t.duration_ms / 1000 if t.duration_ms else None)
         except Exception as exc:                          # noqa: BLE001 - no lyrics is not an error
             print(f"[LYRICS] {t.title}: {exc}", flush=True)
