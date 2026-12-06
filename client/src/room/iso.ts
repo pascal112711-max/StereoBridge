@@ -26,6 +26,7 @@ export interface Proj {
 export interface IsoStage {
   el: HTMLElement; scene: SVGSVGElement; leads: SVGSVGElement;
   spk: Record<string, SVGGElement>; kind: Record<string, string | null>; top: Record<string, number>;
+  ios: Record<string, boolean>;                        // a phone there is drawn as an iPhone
   tags: Record<string, HTMLElement>;
   lines: Record<string, {line: SVGElement; ping: SVGElement; dot: SVGElement; knee: SVGElement}>;
   world: SVGGElement;                                  // everything that stands in the room (not the waves behind it)
@@ -130,13 +131,67 @@ function isoTop(a: number, b: number, h: number, face: string, inner: string): s
   const [x, y] = isoP(a, b, h);
   return `<g data-top="${face === 'a' ? 'a' : 'b'} ${a} ${b} ${h}" transform="matrix(${face === 'a' ? '-.894 .447 .894 .447' : '.894 .447 -.894 .447'} ${x.toFixed(1)} ${y.toFixed(1)})">${inner}</g>`;
 }
+// Phones and tablets are slabs with rounded corners.  On a face 1 px up looks 1.1 times shorter than 1 px along
+// it (1.155 against 1.266), so a corner rx along and rx * RY up comes out round.
+const RY = 1.096;
+/** A button on a device's left or right side or its top edge, from .. to = where along that edge (0 = its top
+ *  end, or its left end on the top edge, as one sees the device from the front). */
+interface Btn { side: 'L' | 'R' | 'T'; from: number; to: number }
+/** A speaker hole on a side. */
+interface Dot { side: 'L' | 'R'; at: number }
+// A rounded rectangle W x H as a list of points (u along the face, v downwards with the top at v = -H).
+function rrOutline(W: number, H: number, rx: number, ry: number, n = 5): [number, number][] {
+  const out: [number, number][] = [];
+  for(const [cx, cy, a0] of [[W - rx, ry - H, -Math.PI / 2], [W - rx, -ry, 0], [rx, -ry, Math.PI / 2], [rx, ry - H, Math.PI]])
+    for(let i = 0; i <= n; i++){ const t = a0 + i / n * Math.PI / 2; out.push([cx + rx * Math.cos(t), cy + ry * Math.sin(t)]); }
+  return out;
+}
+// The convex hull of some points (monotone chain), in order round it.
+function hull2(p: [number, number][]): [number, number][] {
+  const s = p.slice().sort((x, y) => x[0] - y[0] || x[1] - y[1]), lo: [number, number][] = [], up: [number, number][] = [];
+  const turn = (o: [number, number], a: [number, number], b: [number, number]): number => (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+  for(const q of s){ while(lo.length >= 2 && turn(lo[lo.length - 2], lo[lo.length - 1], q) <= 0) lo.pop(); lo.push(q); }
+  for(let i = s.length - 1; i >= 0; i--){ const q = s[i]; while(up.length >= 2 && turn(up[up.length - 2], up[up.length - 1], q) <= 0) up.pop(); up.push(q); }
+  return lo.slice(0, -1).concat(up.slice(0, -1));
+}
+// A phone or tablet centred on spot s: a slab W wide (in units), D deep and H high with rounded corners (rx, ry
+// in px), standing on h, its front facing the listener with `front` drawn on it (u, v as in isoFace).  Its rim
+// is the outline of the front and the back together (data-hull: isoIndex redraws it for every view); buttons
+// stand .7 px out of it.  Only the side that faces the viewer (+a or +b) gets its buttons: from every view the
+// camera takes the other one is behind the slab.
+function isoSlab(s: Pick<Spot, 'a' | 'b' | 'face'>, W: number, D: number, h: number, H: number, rx: number, ry: number,
+                 btn: Btn[], front: string, dots: Dot[]): string {
+  const fa = s.face === 'a', Wp = 447 * W, Dp = 447 * D, bump = .7 / 447, f = (x: number): string => x.toFixed(2);
+  const a0 = s.a - (fa ? D : W) / 2, b0 = s.b - (fa ? W : D) / 2;
+  // a point (u, v) of the front's outline, t behind the front
+  const at = (u: number, v: number, t: number): number[] => fa ? [a0 + D - t, b0 + u / 447, h - v] : [a0 + u / 447, b0 + D - t, h - v];
+  const rim: number[] = [];
+  for(const [u, v] of rrOutline(Wp, H, rx, ry)) for(const t of [0, D]) rim.push(...at(u, v, t));
+  const seen: [number, number][] = [];
+  for(let i = 0; i < rim.length; i += 3) seen.push(isoP(rim[i], rim[i + 1], rim[i + 2]));
+  let svg = `<g class="m-dev"><polygon class="edge" data-hull="${rim.map(x => +x.toFixed(5)).join(' ')}" points="${isoPts(hull2(seen))}"/>`;
+  // the side facing the viewer: the device's right one where it faces along b, its left one where it faces along a
+  // (on a face along a, u runs to the device's left)
+  const vis = fa ? 'L' : 'R';
+  let side = '', top = '';
+  for(const b of btn){
+    if(b.side === vis) side += `<rect class="btn" x="${f(Dp * .2)}" y="${f((b.from - 1) * H)}" width="${f(Dp * .6)}" height="${f((b.to - b.from) * H)}" rx="${f(Dp * .3)}"/>`;
+    else if(b.side === 'T') top += `<rect class="btn" x="${f((fa ? 1 - b.to : b.from) * Wp)}" y="${f(Dp * .2)}" width="${f((b.to - b.from) * Wp)}" height="${f(Dp * .6)}" rx="${f(Dp * .3)}"/>`;
+  }
+  for(const d of dots) if(d.side === vis) side += `<circle class="dev-hole" cx="${f(Dp / 2)}" cy="${f((d.at - 1) * H)}" r=".4"/>`;
+  // a side runs from the back (u = 0) to the front (u = Dp)
+  if(side) svg += fa ? isoFace(a0, b0 + W + bump, h, 'b', side) : isoFace(a0 + W + bump, b0, h, 'a', side);
+  if(top) svg += isoTop(a0, b0, h + H + .7, s.face, top);
+  svg += isoFace(fa ? a0 + D : a0, fa ? b0 : b0 + D, h, s.face, `<rect class="glass" y="${-H}" width="${Wp.toFixed(1)}" height="${H}" rx="${rx}" ry="${f(ry)}"/>` + front);
+  return svg + '</g>';
+}
 // The model at one position: kind = 'phone' | 'tablet' | 'desktop' for a connected device, else the speaker.
 // box: the space it takes up (every piece is centred on the spot, so the widest and the tallest say it all).
 // body: the same for the device without what it stands on.  screen: where a device's screen is.
 // The devices have the proportions of real ones seen from the front (the camera does look at them from there):
 // a phone about 9 : 16, a tablet 4 : 3 on its side, a laptop with a 16 : 10 lid.  Along a face 1 unit is
 // 565.7 px and 1 px of height is 1.155 px, both before the view foreshortens them.
-function isoModel(s: Spot, kind: string | null): {svg: string; top: number; box: Box3; body: Box3; screen: Screen | null} {
+function isoModel(s: Spot, kind: string | null, ios = false): {svg: string; top: number; box: Box3; body: Box3; screen: Screen | null} {
   const out: string[] = [];
   let h = s.h, top = 0, wide = 0, deep = 0, screen: Screen | null = null, dev: [number, number, number] | null = null;
   const add = (w: number, d: number, H: number, cls: string, detail?: Detail) => {
@@ -168,17 +223,35 @@ function isoModel(s: Spot, kind: string | null): {svg: string; top: number; box:
       screen = face(W, .007, 3, 3 - LID, Wp - 6, LID - 7, 2, back.a, back.b);
       top = h + LID; dev = [W, D, foot];
     }else if(kind === 'tablet'){
-      const W = .13, H = 46;
-      add(W, .012, H, 'm-dev', (Wd, Hd) => `<rect class="scr" x="3" y="${3 - Hd}" width="${(Wd - 6).toFixed(1)}" height="${Hd - 6}" rx="3"/>` +
-        `<circle class="cam" cx="${(Wd / 2).toFixed(1)}" cy="${(1.6 - Hd).toFixed(1)}" r="1"/>` + isoEq(8, Wd - 16, -9, 24, 8));
-      screen = face(W, .012, 3, 3 - H, 447 * W - 6, H - 6, 3);
-      top = h + H; dev = [W, .012, foot];
+      // every tablet is drawn as an iPad, on its side: even bezels, the front camera in the middle of the long
+      // edge, the volume buttons on the top edge near the left and the top button on the left edge
+      const W = .13, D = .007, H = 46, Wp = 447 * W, bx = 3.2, by = 3, r = 2.2;
+      out.push(isoSlab(s, W, D, h, H, 4, 4.4, [{side: 'T', from: .07, to: .15}, {side: 'T', from: .17, to: .25}, {side: 'L', from: .12, to: .34}],
+        `<rect class="scr" x="${bx}" y="${by - H}" width="${(Wp - 2 * bx).toFixed(1)}" height="${H - 2 * by}" rx="${r}" ry="${r * RY}"/>` +
+        `<circle class="cam" cx="${(Wp / 2).toFixed(1)}" cy="${(1.5 - H).toFixed(1)}" r=".75"/>` + isoEq(9, Wp - 18, -9, 24, 8),
+        // the speakers at both short ends
+        (['L', 'R'] as const).flatMap(side => [.14, .2, .26, .74, .8, .86].map(at => ({side, at})))));
+      wide = Math.max(wide, s.face === 'a' ? D : W); deep = Math.max(deep, s.face === 'a' ? W : D);
+      screen = face(W, D, bx, by - H, Wp - 2 * bx, H - 2 * by, r);
+      top = h + H; dev = [W, D, foot];
     }else{
-      const W = .05, H = 44;
-      add(W, .012, H, 'm-dev', (Wd, Hd) => `<rect class="scr" x="2" y="${2.5 - Hd}" width="${(Wd - 4).toFixed(1)}" height="${Hd - 5}" rx="4"/>` +
-        `<rect class="notch" x="${(Wd / 2 - 3).toFixed(1)}" y="${(4.5 - Hd).toFixed(1)}" width="6" height="2.4" rx="1.2"/>` + isoEq(3.5, Wd - 7, -9, 20, 4));
-      screen = face(W, .012, 2, 2.5 - H, 447 * W - 4, H - 5, 4);
-      top = h + H; dev = [W, .012, foot];
+      // an iPhone: the action button and two volume buttons on the left, the side button on the right, the
+      // Dynamic Island; any other phone is drawn as an Android one: a volume rocker over the power key on the
+      // right, a punch-hole camera, a little less rounded
+      const W = .05, D = .009, H = 44, Wp = 447 * W;
+      const [rx, bx, by, r] = ios ? [4.4, 1.5, 1.6, 3.2] : [3.4, 1.3, 1.5, 2.4];
+      const btn: Btn[] = ios ? [{side: 'L', from: .19, to: .25}, {side: 'L', from: .3, to: .39}, {side: 'L', from: .42, to: .51}, {side: 'R', from: .3, to: .46}]
+                             : [{side: 'R', from: .2, to: .38}, {side: 'R', from: .43, to: .51}];
+      const cam = ios ? `<rect class="notch" x="${(Wp / 2 - 3.3).toFixed(1)}" y="${(by + 1.1 - H).toFixed(1)}" width="6.6" height="2" rx="1" ry="1"/>`
+                      : `<circle class="cam" cx="${(Wp / 2).toFixed(1)}" cy="${(by + 2 - H).toFixed(1)}" r="1.05"/>`;
+      out.push(isoSlab(s, W, D, h, H, rx, rx * RY, btn,
+        `<rect class="dev-slit" x="${(Wp / 2 - 2.6).toFixed(1)}" y="${(.45 - H).toFixed(1)}" width="5.2" height=".5" rx=".25"/>` +
+        `<rect class="scr" x="${bx}" y="${by - H}" width="${(Wp - 2 * bx).toFixed(1)}" height="${H - 2 * by}" rx="${r}" ry="${(r * RY).toFixed(2)}"/>` +
+        cam + isoEq(3.5, Wp - 7, -9, 20, 4) +
+        `<rect class="dev-bar" x="${(Wp / 2 - 3.6).toFixed(1)}" y="${(-by - 1.5).toFixed(1)}" width="7.2" height=".7" rx=".35"/>`, []));
+      wide = Math.max(wide, s.face === 'a' ? D : W); deep = Math.max(deep, s.face === 'a' ? W : D);
+      screen = face(W, D, bx, by - H, Wp - 2 * bx, H - 2 * by, r);
+      top = h + H; dev = [W, D, foot];
     }
   }else if(s.model === 'tower'){
     add(.045, .045, 128, 'm-spk', (W, H) => isoCone(W / 2, -H * .86, 3.2) + isoCone(W / 2, -H * .62, 6) + isoCone(W / 2, -H * .32, 7.5)); top = 128;
@@ -334,6 +407,18 @@ function isoIndex(root: Element): Geo[] {
       },
     });
   }
+  // the rim of a phone or tablet: the outline of all its corner points as this view sees them
+  for(const e of root.querySelectorAll<SVGElement>('[data-hull]')){
+    const v = num(e.dataset.hull!), o = e.getAttribute('points')!;
+    out.push({
+      pose({P}){
+        const q: [number, number][] = [];
+        for(let i = 0; i < v.length; i += 3) q.push(P(v[i], v[i + 1], v[i + 2]));
+        e.setAttribute('points', pts(hull2(q)));
+      },
+      home(){ e.setAttribute('points', o); },
+    });
+  }
   for(const e of root.querySelectorAll<SVGElement>('[data-pts]')){
     const v = num(e.dataset.pts!), attr = e.tagName === 'polygon' ? 'points' : 'd', o = e.getAttribute(attr)!;
     out.push({
@@ -364,7 +449,7 @@ export function isoMount(el: HTMLElement, tagFor: (role: string) => HTMLElement)
   const scene = el.querySelector<SVGSVGElement>('.iso')!, leads = el.querySelector<SVGSVGElement>('.leads')!;
   const world = scene.querySelector<SVGGElement>('.iso-world')!;
   // the room itself is indexed now, while the positions are still empty: each brings its own pieces (isoSetModel)
-  const st: IsoStage = {el, scene, leads, spk: {}, kind: {}, top: {}, tags: {}, lines: {}, world, view: null, box: {}, body: {}, screen: {},
+  const st: IsoStage = {el, scene, leads, spk: {}, kind: {}, ios: {}, top: {}, tags: {}, lines: {}, world, view: null, box: {}, body: {}, screen: {},
                         solids: room.solids, marks: room.marks, geo: isoIndex(world), spkGeo: {}, destroy: () => {}};
   for(const g of scene.querySelectorAll<SVGGElement>('.spk')){
     const role = g.dataset.role!, sl = SLOTS.find(x => x.role === role)!, tag = tagFor(role);
@@ -401,13 +486,15 @@ export function isoMount(el: HTMLElement, tagFor: (role: string) => HTMLElement)
   };
   return st;
 }
-export function isoSetModel(st: IsoStage, role: string, kind: string | null): boolean {
-  if(st.kind[role] === kind && st.top[role] !== undefined) return false;
-  const s = ISO_SPOTS[role], m = isoModel(s, kind), [x, y] = isoP(s.a, s.b, s.h), at = `data-at="${s.a} ${s.b} ${s.h}"`;
+/** Put the model of `kind` at a position (null: the speaker); ios: a phone is an iPhone (else an Android one). */
+export function isoSetModel(st: IsoStage, role: string, kind: string | null, ios = false): boolean {
+  ios = ios && kind === 'phone';
+  if(st.kind[role] === kind && st.ios[role] === ios && st.top[role] !== undefined) return false;
+  const s = ISO_SPOTS[role], m = isoModel(s, kind, ios), [x, y] = isoP(s.a, s.b, s.h), at = `data-at="${s.a} ${s.b} ${s.h}"`;
   st.spk[role].innerHTML = `<ellipse class="halo" ${at} cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" rx="46" ry="23"/>` +
     `<g class="rings" ${at} transform="translate(${x.toFixed(1)} ${y.toFixed(1)}) scale(1 .5)"><circle r="48"/><circle r="48"/><circle r="48"/></g>` + m.svg +
     isoCode(role, s, m.top) + isoPlus(s, m.top);
-  st.kind[role] = kind; st.top[role] = m.top; st.box[role] = m.box; st.body[role] = m.body; st.screen[role] = m.screen;
+  st.kind[role] = kind; st.ios[role] = ios; st.top[role] = m.top; st.box[role] = m.box; st.body[role] = m.body; st.screen[role] = m.screen;
   st.spkGeo[role] = isoIndex(st.spk[role]);
   if(st.view){ const p = isoProj(st.view); for(const g of st.spkGeo[role]) g.pose(p); }      // the camera is somewhere else just now
   return true;

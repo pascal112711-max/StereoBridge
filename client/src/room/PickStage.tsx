@@ -1,7 +1,7 @@
 // The role map on the setup page: the same room, tap the position (or its name) this device stands at.
 import { useLayoutEffect, useRef } from 'react';
 import { useLang, tr } from '../i18n';
-import { deviceKind } from '../platform';
+import { IS_IOS, deviceKind } from '../platform';
 import { selectRole } from '../engine/engine';
 import { roleCode, type Role } from '../engine/roles';
 import { isoLeads, isoMark, isoMount, isoSetModel, type IsoStage } from './iso';
@@ -43,7 +43,7 @@ export function PickStage({role, disabled}: {role: Role; disabled: boolean}) {
     if(!st) return;
     for(const r in st.spk){
       const me = r === role, g = st.spk[r];
-      isoSetModel(st, r, me ? deviceKind() : null);
+      isoSetModel(st, r, me ? deviceKind() : null, IS_IOS);
       g.classList.toggle('me', me);
       g.classList.toggle('dis', disabled && !me);
       isoMark(st, r, me, false, me ? .6 : 0);

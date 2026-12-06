@@ -126,6 +126,14 @@
 .spk.live .eq rect,.spk.me .eq rect{animation:isoEq .9s ease-in-out infinite alternate}
 @keyframes isoEq{0%{transform:scaleY(.15)}50%{transform:scaleY(1)}100%{transform:scaleY(.4)}}
 .spk .notch,.spk .cam{fill:#05040F}
+/* phones and tablets: a rim (the slab's sides), the glass front, buttons and holes; their lines keep one width when
+   the camera comes close */
+.m-dev .edge{fill:#3A2F80}
+.spk .glass{fill:#0B0822;stroke:#FF3FD0;stroke-width:1;vector-effect:non-scaling-stroke}
+.spk .btn{fill:#8A78E0;stroke:#FF3FD0;stroke-width:.8;vector-effect:non-scaling-stroke}
+.spk .dev-hole{fill:#05040F}
+.spk .dev-slit{fill:rgba(255,255,255,.22)}
+.spk .dev-bar{fill:rgba(255,255,255,.7)}
 .spk .key{fill:rgba(255,255,255,.24)}.spk .key.pad{fill:rgba(255,255,255,.12)}
 .scr-wave{fill:none;stroke:#FFE14D;stroke-width:1.2}
 /* nothing connected: a blue hologram of the speaker, with a "+" to drop a device on */

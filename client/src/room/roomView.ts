@@ -57,6 +57,8 @@ function kindOf(d: DeviceInfo): 'phone' | 'tablet' | 'desktop' {
   const l = d.label || '';
   return /iPad|Pad|Tab/i.test(l) ? 'tablet' : /Windows|Mac/.test(l) ? 'desktop' : 'phone';
 }
+// an iPhone (Safari reports "iPhone"; the iOS app its own name), else an Android phone
+function isIos(d: DeviceInfo): boolean { return /iPhone|iPad|iPod|iOS/i.test(d.label || ''); }
 const KIND_ICON = {phone: '#d-phone', tablet: '#d-tablet', desktop: '#d-laptop'};
 function kindName(k: string): string { return ({phone: tr('手机', 'phone'), tablet: tr('平板', 'tablet'), desktop: tr('电脑', 'computer')} as Record<string, string>)[k] || ''; }
 // old pages report no status code, only the Chinese label
@@ -244,7 +246,7 @@ export function mountRoom(root: HTMLElement): RoomView {
       s.root.style.setProperty('--lv', lv);
       // the model at this position follows the first device there (phone / tablet / laptop), else an empty speaker
       const first = filled ? findDev(Number((s.devs.firstElementChild as HTMLElement).dataset.id)) : null;
-      if(isoSetModel(roomStage, r, first ? kindOf(first) : null)){ moved = true; if(first) cam.burst(r); if(r === at) reframe = true; }
+      if(isoSetModel(roomStage, r, first ? kindOf(first) : null, !!first && isIos(first))){ moved = true; if(first) cam.burst(r); if(r === at) reframe = true; }
       const live = filled && [...s.devs.children].some(c => c.classList.contains('live')), g = roomStage.spk[r];
       g.classList.toggle('empty', !filled); g.classList.toggle('on', filled); g.classList.toggle('live', live);
       g.style.setProperty('--lv', lv);
