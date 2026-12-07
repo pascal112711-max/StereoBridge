@@ -218,7 +218,8 @@ def test_the_panel_sets_lyrics_and_light_and_bad_values_are_ignored():
         assert b.fx["flash"] is True
         ctl.say(type="fx", flash=False, flash_level=7, bg="#A0B0C0", lyrics="no", style="disco")
         await asyncio.sleep(0.02)
-        assert b.fx == {"lyrics": True, "flash": False, "flash_level": 1.0, "bg": "#a0b0c0", "online": True}
+        assert b.fx == {"lyrics": True, "flash": False, "flash_level": 1.0, "bg": "#a0b0c0", "online": True,
+                        "lyrics_ms": 0}
         assert dev.msgs("nowplaying")[-1]["fx"]["bg"] == "#a0b0c0"
         ctl.say(type="fx", bg="red", flash_level=float("nan"))
         await asyncio.sleep(0.02)
@@ -226,6 +227,34 @@ def test_the_panel_sets_lyrics_and_light_and_bad_values_are_ignored():
         ctl.say(type="fx", bg="auto")
         await asyncio.sleep(0.02)
         assert b.fx["bg"] == "auto"
+    run(go())
+
+
+def test_lyrics_follow_the_measured_device_delay_and_the_hand_set_shift(tmp_path):
+    async def go():
+        b = make(settings_path=tmp_path / "s.json")
+        w = b.watcher = FakeWatcher()
+        b.fx["online"] = False
+        ctl, _ = await connect(b, "10.0.53.2", "CONTROL")
+        w.track = dict(app="Apple", title="Song", artist="Band", playing=True, pos_ms=1000.0, at_ms=50000.0)
+        assert await b.nowplaying_tick()
+        assert ctl.msgs("nowplaying")[-1]["track"]["at_ms"] == 50000.0          # nothing measured, nothing set
+        b.settings.av_extra_ms = 120.0                                          # devices sound 120 ms late
+        ctl.say(type="fx", lyrics_ms=-333)                                     # lyrics 330 ms earlier
+        await asyncio.sleep(0.02)
+        last = ctl.msgs("nowplaying")[-1]
+        assert last["fx"]["lyrics_ms"] == -330 and last["track"]["at_ms"] == 50000.0 + 120 - 330
+        ctl.say(type="fx", lyrics_ms=99999)
+        await asyncio.sleep(0.02)
+        assert b.fx["lyrics_ms"] == srv.LYRICS_OFFSET_LIMIT
+        for bad in (True, "500", float("nan")):
+            ctl.say(type="fx", lyrics_ms=bad)
+            await asyncio.sleep(0.02)
+            assert b.fx["lyrics_ms"] == srv.LYRICS_OFFSET_LIMIT
+        b.flush_save_now()
+        b.settings.save()
+        again = make(settings_path=tmp_path / "s.json")                          # kept across restarts
+        assert again.fx["lyrics_ms"] == srv.LYRICS_OFFSET_LIMIT
     run(go())
 
 
@@ -242,12 +271,19 @@ def test_beats_go_out_on_the_packet_timeline_only_while_flash_is_on():
         await asyncio.sleep(0.05)
         beats = dev.msgs("beat")
         assert [m["ms"] for m in beats] == [5200.0, 5500.0] and all(0 < m["s"] <= 1 for m in beats)
+        b.settings.av_extra_ms = 80.0                                           # devices sound 80 ms late
+        for k in range(60, 80):
+            mono = kick if k == 70 else quiet
+            await asyncio.to_thread(b.push_samples, np.stack([mono, mono], axis=1), 5000.0 + 20 * k)
+        await asyncio.sleep(0.05)
+        assert dev.msgs("beat")[-1]["ms"] == 5000.0 + 20 * 70 + 80
+        assert len(dev.msgs("beat")) == 3
         b.fx["flash"] = False
         for k in range(30, 60):
             mono = kick if k == 45 else quiet
             await asyncio.to_thread(b.push_samples, np.stack([mono, mono], axis=1), 5000.0 + 20 * k)
         await asyncio.sleep(0.05)
-        assert len(dev.msgs("beat")) == 2
+        assert len(dev.msgs("beat")) == 3
     run(go())
 
 

@@ -203,6 +203,7 @@ REOPEN_WAIT_S = 0.3            # after the default device changed: silence for t
 # earlier (VLC: J key, 50 ms per press), which puts picture and sound back together.
 MIC_INPUT_MS = 10.0            # typical Windows shared-mode microphone latency, part of every calibration reading
 AV_EXTRA_LIMIT = 500.0         # a calibration result beyond this is not believed
+LYRICS_OFFSET_LIMIT = 2000     # ms: how far the lyrics may be moved by hand, either way
 DIAG_KEYS = ("sr", "buf", "under", "fx", "ver", "ceil", "mode", "eng", "ts", "fb", "tsage", "tslag", "clk")
 ROLE_ALIASES = {"L": "FL", "R": "FR"}  # protocol v1 clients (two-phone stereo)
 
@@ -240,6 +241,8 @@ class Settings:
         # channel offset) the devices really sound, on average.  None until a calibration has run.  Only the
         # server sets it (see run_calibration); it is not a setting the panel can send.
         self.av_extra_ms: float | None = None
+        # Lyrics moved by hand (ms, + = later): for a lyrics file timed against another release of the song.
+        self.lyrics_offset_ms = 0
         self.loaded_version: int | None = None     # None = no settings file was found
         self.load()
 
@@ -250,7 +253,7 @@ class Settings:
                 "master": self.master, "master_mute": self.master_mute, "bass_redirect": self.bass_redirect,
                 "av_extra_ms": self.av_extra_ms, "local_fc": self.local_fc, "local_fc_device": self.local_fc_device,
                 "player_sync": self.player_sync, "vlc_port": self.vlc_port, "vlc_password": self.vlc_password,
-                "mpv_pipe": self.mpv_pipe}
+                "mpv_pipe": self.mpv_pipe, "lyrics_offset_ms": self.lyrics_offset_ms}
 
     def load(self) -> None:
         if not self.path or not self.path.exists():
@@ -266,6 +269,9 @@ class Settings:
             extra = _num(data.get("av_extra_ms"), -AV_EXTRA_LIMIT, AV_EXTRA_LIMIT)
             if extra is not None:
                 self.av_extra_ms = round(extra, 1)
+            lo = _num(data.get("lyrics_offset_ms"), -LYRICS_OFFSET_LIMIT, LYRICS_OFFSET_LIMIT)
+            if lo is not None:
+                self.lyrics_offset_ms = int(round(lo / 10) * 10)
 
     def save(self) -> None:
         self.write(self.to_dict())
@@ -499,7 +505,8 @@ class StereoBridge:
         self.lyrics_cache: dict[str, list[tuple[int, str]] | None] = {}
         self.http: object = None               # aiohttp.ClientSession for the lyrics lookups (made on first use)
         self.beat_detector = npx.BeatDetector(RATE)
-        self.fx = {"lyrics": True, "flash": True, "flash_level": 0.6, "bg": "auto", "online": True}
+        self.fx = {"lyrics": True, "flash": True, "flash_level": 0.6, "bg": "auto", "online": True,
+                   "lyrics_ms": self.settings.lyrics_offset_ms}
         self.join = join_qr(join_urls or [])
         self.join_source = join_source           # () -> [url]: checked again while running (join_loop)
         self.https_port = 0                        # the page is also served over https on this port (0: not)
@@ -584,18 +591,27 @@ class StereoBridge:
             self.metro_on = on
 
     # ------------------------------------------------------------------ lyrics and light (now playing)
+    def heard_extra_ms(self) -> float:
+        """How much later than their nominal moment (shared buffer + channel offset) the devices really sound:
+        measured by the microphone calibration, 0 before one has run."""
+        return self.settings.av_extra_ms or 0.0
+
     def publish_beat(self, ms: float, strength: float) -> None:
         """A beat at `ms` on the packets' timeline: each device flashes when its own speaker plays it."""
         peers = tuple(self.clients) + tuple(self.controllers)
         if peers:
+            ms += self.heard_extra_ms()
             asyncio.ensure_future(self.broadcast(peers, {"type": "beat", "ms": round(ms, 1), "s": strength}))
 
     def nowplaying_payload(self) -> dict:
         t = self.track
         track = None
         if t is not None and t.title:
+            # The devices place the song on the packets' timeline, at their nominal moment: also count how much
+            # later they really sound, and the user's own correction of the lyrics.
+            at = t.at_ms + self.heard_extra_ms() + self.fx["lyrics_ms"]
             track = {"app": t.app, "title": t.title, "artist": t.artist, "album": t.album,
-                     "playing": t.playing, "rate": t.rate, "pos_ms": round(t.pos_ms, 1), "at_ms": round(t.at_ms, 1),
+                     "playing": t.playing, "rate": t.rate, "pos_ms": round(t.pos_ms, 1), "at_ms": round(at, 1),
                      "duration_ms": t.duration_ms,
                      "art": f"/nowplaying/art?k={t.art_key}" if t.art else None}
         return {"type": "nowplaying", "available": self.watcher.available, "reason": self.watcher.reason,
@@ -671,7 +687,8 @@ class StereoBridge:
 
     async def set_fx(self, obj: dict) -> None:
         """Control panel: {"type": "fx", "lyrics": bool, "flash": bool (a ripple on each beat), "flash_level": 0..1,
-        "bg": "auto" | "#rrggbb", "online": bool} (any subset)."""
+        "bg": "auto" | "#rrggbb", "online": bool, "lyrics_ms": ms the lyrics are moved later (- = earlier)}
+        (any subset)."""
         fx = self.fx
         for k in ("lyrics", "flash", "online"):
             if isinstance(obj.get(k), bool):
@@ -682,6 +699,10 @@ class StereoBridge:
         bg = obj.get("bg")
         if isinstance(bg, str) and (bg == "auto" or re.fullmatch(r"#[0-9a-fA-F]{6}", bg)):
             fx["bg"] = bg.lower()
+        lo = _num(obj.get("lyrics_ms"), -LYRICS_OFFSET_LIMIT, LYRICS_OFFSET_LIMIT)
+        if lo is not None and not isinstance(obj.get("lyrics_ms"), bool):
+            fx["lyrics_ms"] = self.settings.lyrics_offset_ms = int(round(lo / 10) * 10)
+            self.schedule_save()
         t = self.track
         if fx["online"] and t is not None and t.title and self.lyrics_status == "off":
             self.lyrics_status = "loading"               # switched back on: look up the song playing now
@@ -1607,6 +1628,7 @@ class StereoBridge:
             self.settings.apply({"trim": new_trims})
             self.schedule_save()
             await self.broadcast_config(snap=True)
+            await self.broadcast_nowplaying()            # the lyrics and drops follow the measured delay
             av = self.av_sync()["ms"]
             msg = f"校准完成：各声道已按实测延迟对齐。影音同步：播放器音频请提前 {av} ms。"
             msg_en = (f"Calibration done: every channel is aligned to its measured delay. A/V sync: advance the "

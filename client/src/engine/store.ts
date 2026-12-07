@@ -49,8 +49,9 @@ export interface NpTrack {
   duration_ms: number | null;
   art: string | null;                     // cover image URL on the service
 }
-/** flash / flash_level: a drop on the water on every beat, and how strong. */
-export interface NpFx { lyrics: boolean; flash: boolean; flash_level: number; bg: string; online: boolean }
+/** flash / flash_level: a drop on the water on every beat, and how strong.  lyrics_ms: the lyrics moved by hand
+ *  (ms, + = later), already counted in the track's at_ms. */
+export interface NpFx { lyrics: boolean; flash: boolean; flash_level: number; bg: string; online: boolean; lyrics_ms?: number }
 export interface NowPlaying {
   available: boolean; reason?: string;
   now_ms: number; recvAt: number;         // the service's clock when sent / performance.now() when received

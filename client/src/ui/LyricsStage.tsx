@@ -10,7 +10,7 @@ import { useEffect, useMemo, useRef, useState, type CSSProperties, type MutableR
 import { useTr } from '../i18n';
 import { heardServerMs, onBeat, sendFx } from '../engine/engine';
 import { useApp, type NowPlaying } from '../engine/store';
-import { Range, Segmented, Switch, useLive } from './controls';
+import { Icon, Range, Segmented, Switch, useLive } from './controls';
 import { FALLBACK_PALETTE, appName, artPalette, keyWord, lineAt, paletteOfHex, songPos, textWidth, tokens, type Palette } from './lyrics';
 import { startWater, type Water } from './water';
 
@@ -239,6 +239,9 @@ export function NowPlayingCard() {
   const level = Math.round((fx ? fx.flash_level : 0.6) * 100);
   const [levelShown, levelLive] = useLive(level);
   const picked = useRef(level);
+  const shift = fx ? fx.lyrics_ms || 0 : 0;
+  const [shiftShown, shiftLive] = useLive(shift);
+  const pickedShift = useRef(shift);
   const [custom, setCustom] = useState('#1d6fd8');
   if(!np || !fx) return null;
   const mode = fx.bg === 'auto' ? 'auto' : 'custom';
@@ -267,6 +270,17 @@ export function NowPlayingCard() {
       <label className="sw-row"><span className="sw-text">{tr('在设备上显示歌词', 'Show lyrics on the devices')}
         <span className="sw-state">{tr('正在播放的设备会全屏显示，逐字亮起', 'Playing devices go full screen, word by word')}</span></span>
         <Switch id="fxLyrics" checked={fx.lyrics} remote onChange={(v) => sendFx({lyrics: v})} /></label>
+      <div className="row"><label htmlFor="fxShift">{tr('歌词时间微调', 'Lyrics timing')}</label>
+        <output htmlFor="fxShift">{shiftShown === 0 ? tr('不调整', 'as timed')
+          : (shiftShown > 0 ? '+' : '') + (shiftShown / 1000).toFixed(2) + tr(' 秒', ' s')}</output></div>
+      <Range id="fxShift" min={-2000} max={2000} step={50} value={shift} bipolar ariaLabel={tr('歌词时间微调', 'Lyrics timing')}
+             onInput={(v) => { shiftLive(v); pickedShift.current = v; }}
+             onCommit={() => sendFx({lyrics_ms: pickedShift.current})} />
+      <div className="btns"><button type="button" className="btn" id="fxShiftReset" disabled={shift === 0}
+        onClick={() => { shiftLive(0); pickedShift.current = 0; sendFx({lyrics_ms: 0}); }}><Icon id="i-reset" />{tr('归零', 'Reset')}</button></div>
+      <p className="hint">{tr('歌词比歌声早就往右拖（推后），晚就往左拖（提前），所有设备一起生效。做过麦克风「自动校准」后，设备的实际播放延迟已自动算进去。',
+        "Lyrics ahead of the singing: drag right (later); behind it: drag left (earlier). Applies to every device. After a microphone Auto calibrate, the devices' measured delay is already counted.")}</p>
+      <div className="sep" />
       <label className="sw-row"><span className="sw-text">{tr('跟着节拍落下水滴', 'A drop on every beat')}
         <span className="sw-state">{tr('每个节拍都在水面上荡开一圈涟漪', 'Each beat sends a ring across the water')}</span></span>
         <Switch id="fxFlash" checked={fx.flash} remote onChange={(v) => sendFx({flash: v})} /></label>
